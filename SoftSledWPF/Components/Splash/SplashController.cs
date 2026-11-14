@@ -2549,16 +2549,41 @@ namespace SoftSled.Components.Splash {
                          // (observed: exactly one of these per session, in
                          // the boot batch).
                     if (rdr.Remaining >= 16) {
-                        _deviceCallbackObj = rdr.ReadU32();
-                        _deviceCallbackCtx = rdr.ReadU32();
+                        uint objcb = rdr.ReadU32();
+                        uint ctxcb = rdr.ReadU32();
                         int scrW = rdr.ReadI32();
                         int scrH = rdr.ReadI32();
-                        _deviceHandle = dev.Handle;
-                        _dumper?.OnEvent($"  XeDevice_Create dev=0x{dev.Handle:X8} objcb=0x{_deviceCallbackObj:X8} " +
-                                         $"ctxcb=0x{_deviceCallbackCtx:X8} screen=({scrW}×{scrH})");
+                        // EXTRAS-REGRESSION TEST (2026-07-29): the known-good
+                        // Jun-12 build DROPPED XeDevice_Create entirely — no
+                        // device callback registered, so no OnCreated and no
+                        // OnSurfacePoolAllocation acks — and could open Extras.
+                        // Wire diff (working vs current, same Extras nav):
+                        //   working: 0 Context_CreateGroup, Extras renders
+                        //            INLINE (visuals parented into main tree);
+                        //            0 LocalDeviceCallback sent.
+                        //   current: 1 Context_CreateGroup, WMC hosts Extras
+                        //            as an isolated plugin via the Splash::
+                        //            Desktop FormWindow 2nd context (group
+                        //            0x11) our single-context renderer can't
+                        //            drive → WMC blocks; 82 LocalDeviceCallback
+                        //            sent. Hypothesis: our device/pool acks
+                        //            advertise plugin-hosting capability and
+                        //            flip WMC onto the group/FormWindow path.
+                        // Suppressing device-callback registration reproduces
+                        // the working build's outbound profile (both device
+                        // acks self-gate on _deviceCallbackObj==0). Flip to
+                        // false to restore.
+                        const bool SuppressDeviceCallbacks = true;
+                        if (!SuppressDeviceCallbacks) {
+                            _deviceCallbackObj = objcb;
+                            _deviceCallbackCtx = ctxcb;
+                            _deviceHandle = dev.Handle;
+                            SendDeviceOnCreated();
+                        }
+                        _dumper?.OnEvent($"  XeDevice_Create dev=0x{dev.Handle:X8} objcb=0x{objcb:X8} " +
+                                         $"ctxcb=0x{ctxcb:X8} screen=({scrW}×{scrH}) suppressDeviceCallbacks={SuppressDeviceCallbacks}");
                         _logger?.LogInfo($"[splash] XeDevice_Create dev=0x{dev.Handle:X8} screen=({scrW}×{scrH}) " +
-                                         $"— device callback registered, sending OnCreated");
-                        SendDeviceOnCreated();
+                                         $"suppressDeviceCallbacks={SuppressDeviceCallbacks}");
                     }
                     break;
                 case 26: // Post-init ping observed on device handles. NOT
@@ -4006,6 +4031,10 @@ namespace SoftSled.Components.Splash {
         /// </summary>
         private void SendDeviceOnCreated() {
             if (_deviceCallbackObj == 0 || _deviceCallbackCtx == 0) return;
+            // fAllowDynamicPool=1 → WMC full atlas mode. (Tested 0 for the
+            // Extras regression 2026-07-29: ZERO difference, so atlas mode is
+            // NOT what breaks Extras — reverted to 1 to keep the atlas memory
+            // savings.)
             const uint fAllowDynamicPool = 1;
             byte[] payload = new byte[20];
             int p = 0;
