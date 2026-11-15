@@ -444,7 +444,7 @@ namespace SoftSled.Components.Splash {
             if (!_registry.TryGetObject(_videoBoundVisualHandle, out var obj)
                 || !(obj is SplashVisual bound)) return;
 
-            if (!TryComputeVisualRenderedRect(bound, out var newRect)) {
+            if (!TryComputeVideoRenderedRect(bound, out var newRect)) {
                 // Bound visual not yet rooted, or zero-sized. Don't
                 // clear — wait for a future tick to re-evaluate.
                 _dumper?.OnEvent($"    [VIDEO-RECT] {trigger} touched=0x{touched.Handle:X8} hops={hops} bound=0x{_videoBoundVisualHandle:X8} (unrooted/zero — skipped)");
@@ -534,6 +534,212 @@ namespace SoftSled.Components.Splash {
             RaiseVideoPipCandidateChanged(0, Rect.Empty);
         }
 
+        // ============================================================
+        //  Every Visual WMC currently draws the video into
+        // ------------------------------------------------------------
+        //  WMC places the video by Surface_Draw'ing the video surface
+        //  into a RenderBuilder and binding that to a Visual. It can do
+        //  this for SEVERAL visuals at once: on the home screen the video
+        //  is both the full-screen background and the (often off-screen)
+        //  "Now Playing" tile. We have one video plane, so we keep every
+        //  such visual here with the destination rectangle WMC gave
+        //  (visual-local pixels) and route the plane to whichever is the
+        //  largest one actually visible on screen.
+        //
+        //  A visual leaves the set when its content is replaced by
+        //  something that is not the video, when it is destroyed, or when
+        //  the video instance closes.
+        // ============================================================
+        private sealed class VideoDrawTarget {
+            public float DstX, DstY, DstW, DstH;   // visual-local; W/H <= 0 = whole visual
+            public uint PoolHandle;
+            public int  VideoUid;
+            public VideoStripRaw[] Strips;         // null = no source-crop info
+        }
+
+        /// <summary>One piece of the video as WMC laid it out: which part of
+        /// the frame (<see cref="Source"/>, normalised 0..1) goes to which
+        /// on-screen rectangle (<see cref="Dest"/>, splash-host pixels).</summary>
+        public struct VideoStrip {
+            public Rect Source;
+            public Rect Dest;
+        }
+
+        /// <summary>
+        /// The current video layout exactly as WMC drew it: one strip for the
+        /// Normal / Zoom / Stretch modes (each is just a different source
+        /// crop mapped onto the destination), many thin strips for the
+        /// non-linear mode. False when WMC has not placed the video, or the
+        /// placement carried no source rectangle — callers then fall back to
+        /// fitting the whole frame into the routed rectangle.
+        /// UI thread only.
+        /// </summary>
+        public bool TryGetVideoLayout(out VideoStrip[] strips) {
+            strips = null;
+            if (_videoBoundVisualHandle == 0 || _host == null || !_lastVideoInput.Valid) return false;
+            if (!_videoDrawTargets.TryGetValue(_videoBoundVisualHandle, out var t) || t.Strips == null || t.Strips.Length == 0) return false;
+            if (!_registry.TryGetObject(_videoBoundVisualHandle, out var o) || !(o is SplashVisual v)) return false;
+            double vw = _lastVideoInput.Width, vh = _lastVideoInput.Height;
+            try {
+                var tr = v.DrawingVisual.TransformToAncestor(_host);
+                var result = new VideoStrip[t.Strips.Length];
+                for (int i = 0; i < t.Strips.Length; i++) {
+                    var r = t.Strips[i];
+                    // dst w/h <= 0 is the "stretch to visual" idiom.
+                    double dw = r.Dw > 0 ? r.Dw : v.SizeX, dh = r.Dh > 0 ? r.Dh : v.SizeY;
+                    if (r.Sw <= 0 || r.Sh <= 0 || dw <= 0 || dh <= 0) return false;
+                    result[i].Source = new Rect(r.Sx / vw, r.Sy / vh, r.Sw / vw, r.Sh / vh);
+                    result[i].Dest   = tr.TransformBounds(new Rect(r.Dx, r.Dy, dw, dh));
+                }
+                strips = result;
+                return true;
+            } catch { return false; }   // visual not rooted yet
+        }
+        private readonly System.Collections.Generic.Dictionary<uint, VideoDrawTarget> _videoDrawTargets
+            = new System.Collections.Generic.Dictionary<uint, VideoDrawTarget>();
+
+        /// <summary>True once WMC has told us where the video goes for the
+        /// current media: the gradient/corner heuristics stand down.</summary>
+        private bool HasRealVideoPlacement => _videoDrawTargets.Count > 0;
+
+        /// <summary>
+        /// On-screen rectangle of the video inside <paramref name="v"/>: the
+        /// destination rect WMC drew the video surface to (when known),
+        /// carried through the visual's composed transform. Falls back to
+        /// the whole visual.
+        /// </summary>
+        private bool TryComputeVideoRenderedRect(SplashVisual v, out Rect rect) {
+            rect = Rect.Empty;
+            if (v == null || _host == null) return false;
+            if (!_videoDrawTargets.TryGetValue(v.Handle, out var t) || t.DstW <= 0 || t.DstH <= 0)
+                return TryComputeVisualRenderedRect(v, out rect);
+            Rect captured = Rect.Empty;
+            bool ok = false;
+            Action work = () => {
+                try {
+                    var tr = v.DrawingVisual.TransformToAncestor(_host);
+                    captured = tr.TransformBounds(new Rect(t.DstX, t.DstY, t.DstW, t.DstH));
+                    ok = true;
+                } catch { /* not rooted yet */ }
+            };
+            if (_uiDispatcher.CheckAccess()) work();
+            else { try { _uiDispatcher.Invoke(work); } catch { } }
+            if (ok) rect = captured;
+            return ok;
+        }
+
+        private static bool IsChainDeactivated(SplashVisual v) {
+            int guard = 0;
+            for (var n = v; n != null && guard++ < 64; n = n.Parent) {
+                if (n.DataBitsDeactivated) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Is the video in <paramref name="v"/> actually showing? Walks the
+        /// ancestor chain: every visual must be Visible, not on a
+        /// deactivated (cached) page, not fully transparent, and not in the
+        /// middle of fading OUT (an Alpha animation playing toward 0 — the
+        /// outgoing page of a transition, which WMC only destroys a second
+        /// later). The on-screen test is done by the caller on the rect.
+        /// </summary>
+        private bool IsVideoVisualShowing(SplashVisual v, System.Collections.Generic.HashSet<uint> fadingOut) {
+            int guard = 0;
+            for (var n = v; n != null && guard++ < 64; n = n.Parent) {
+                if (!n.Visible) return false;
+                if (n.DataBitsDeactivated) return false;
+                if (n.AlphaByte == 0) return false;
+                if (fadingOut != null && fadingOut.Contains(n.Handle)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Visuals with an Alpha animation currently playing toward
+        /// (near) zero.</summary>
+        private System.Collections.Generic.HashSet<uint> CollectFadingOutVisuals() {
+            System.Collections.Generic.HashSet<uint> set = null;
+            foreach (var a in _playingAnimations) {
+                if (a.Kind != Objects.AnimationKind.Alpha) continue;
+                var kfs = a.Keyframes;
+                int n = a.KeyframeCount;
+                if (kfs == null || n <= 0 || n > kfs.Length) continue;
+                if (kfs[n - 1].FloatValue > 0.02f) continue;
+                (set ?? (set = new System.Collections.Generic.HashSet<uint>())).Add(a.TargetVisual);
+            }
+            return set;
+        }
+
+        // Set whenever the scene may have changed which video visual is
+        // showing: a wire batch was applied, or an animation finished.
+        // Consumed once per rendered frame (see PollVideoRectTick) so a
+        // burst of batches costs one evaluation.
+        private bool _videoSceneDirty;
+        private void MarkVideoSceneDirty() {
+            if (_videoDrawTargets.Count > 0) _videoSceneDirty = true;
+        }
+
+        /// <summary>
+        /// Pick, among the visuals WMC draws the video into, the one with
+        /// the largest area actually on screen, and make it the bound
+        /// visual. Visuals that are gone, unrooted, on a deactivated
+        /// (cached) page, or entirely off-screen are skipped. Keeps the
+        /// current binding when nothing qualifies, so a transient
+        /// (mid-navigation) gap does not bounce the video around.
+        /// </summary>
+        private void SelectVideoBoundVisual(string trigger) {
+            if (_videoDrawTargets.Count == 0 || _host == null) return;
+            var hostRect = new Rect(0, 0, _host.ActualWidth, _host.ActualHeight);
+            if (hostRect.Width <= 0 || hostRect.Height <= 0) return;
+
+            var fadingOut = CollectFadingOutVisuals();
+            SplashVisual best = null;
+            double bestArea = 0;
+            System.Collections.Generic.List<uint> dead = null;
+            foreach (var kv in _videoDrawTargets) {
+                if (!_registry.TryGetObject(kv.Key, out var o) || !(o is SplashVisual cand)) {
+                    (dead ?? (dead = new System.Collections.Generic.List<uint>())).Add(kv.Key);
+                    continue;
+                }
+                if (!IsVideoVisualShowing(cand, fadingOut)) continue;
+                if (!TryComputeVideoRenderedRect(cand, out var r)) continue;
+                var vis = Rect.Intersect(r, hostRect);
+                if (vis.IsEmpty) continue;
+                double area = vis.Width * vis.Height;
+                // Hysteresis: the current binding keeps the plane unless a
+                // rival is clearly larger, so two near-equal rects (or one
+                // mid-animation) do not flip-flop frame to frame.
+                if (cand.Handle == _videoBoundVisualHandle) area *= 1.15;
+                if (area > bestArea) { bestArea = area; best = cand; }
+            }
+            if (dead != null) foreach (uint h in dead) _videoDrawTargets.Remove(h);
+            if (best == null || best.Handle == _videoBoundVisualHandle) return;
+
+            var t = _videoDrawTargets[best.Handle];
+            _dumper?.OnEvent($"    [VIDEO-SELECT] {trigger}: vis=0x{best.Handle:X8} wins among {_videoDrawTargets.Count} video visual(s) (visible area {bestArea:F0})");
+            SetVideoBoundVisual(best, t.PoolHandle, t.VideoUid);
+        }
+
+        /// <summary>A visual stopped carrying the video (content replaced or
+        /// destroyed). Drop it and, if it held the plane, re-select.</summary>
+        private void RemoveVideoDrawTarget(uint visualHandle, string reason) {
+            if (!_videoDrawTargets.Remove(visualHandle)) return;
+            _dumper?.OnEvent($"    [VIDEO-TARGET-] vis=0x{visualHandle:X8} {reason} ({_videoDrawTargets.Count} left)");
+            if (visualHandle != _videoBoundVisualHandle) return;
+            // Let the selector move the plane to another live target; with
+            // none left the plane reverts to the full canvas.
+            _videoBoundVisualHandle = 0;
+            _videoBoundLastRect     = Rect.Empty;
+            SelectVideoBoundVisual(reason);
+            if (_videoBoundVisualHandle == 0) {
+                StopVideoRectPolling();
+                _videoBoundPoolHandle = 0;
+                _videoBoundUid        = 0;
+                ResetPipStalenessState();
+                RaiseVideoPipCandidateChanged(0, Rect.Empty);
+            }
+        }
+
         // ---- Per-frame PiP rect polling (follows animated box moves) ----
         private void StartVideoRectPolling() {
             Action hook = () => {
@@ -566,9 +772,17 @@ namespace SoftSled.Components.Splash {
         // the staleness guards (unrooted + occlusion) — see the field-block
         // comment at _pipUnresolvableStreak.
         private void PollVideoRectTick() {
+            // Re-pick which video visual is showing only when the scene
+            // changed (a batch was applied / an animation finished) — not on
+            // a timer. Evaluated here, once per rendered frame, so layout
+            // from the batch has been applied before rects are measured.
+            if (_videoSceneDirty) {
+                _videoSceneDirty = false;
+                SelectVideoBoundVisual("scene change");
+            }
             if (_videoBoundVisualHandle == 0) return;
             if (!_registry.TryGetObject(_videoBoundVisualHandle, out var obj) || !(obj is SplashVisual bound)) return;
-            if (!TryComputeVisualRenderedRect(bound, out var r)) {
+            if (!TryComputeVideoRenderedRect(bound, out var r)) {
                 // Bound box no longer resolvable (detached / reparented out
                 // of the displayed tree). Transient failures happen right
                 // after binding; a persistent one (~1 s at 60 Hz) means the
@@ -782,6 +996,99 @@ namespace SoftSled.Components.Splash {
             _dynamicSurfaceByUid = new System.Collections.Generic.Dictionary<int, DynamicSurfaceEntry>();
         private int _activeVideoInstanceCount;
 
+        // ============================================================
+        //  LocalVideoPoolCallback (UNDOCUMENTED in MS-RRSP2 §2.2.5)
+        // ------------------------------------------------------------
+        //  XeDevice_CreateVideoPool carries an owner callback
+        //  (_priv_objcbOwner, _priv_ctxcbOwner). WMC's server side
+        //  (Microsoft.MediaCenter.UI.dll, Protocols.Splash.Rendering.
+        //  LocalVideoPoolCallback) expects the RENDERER to call back on it:
+        //    msgid 0  OnInvalidate   (target)
+        //    msgid 1  OnInputChanged (target, sizeTargetPxl, sizeAspectRatioPxl,
+        //                             nFrameRateNumerator, nFrameRateDenominator,
+        //                             nFormat)
+        //  OnInputChanged is how WMC learns the video's size. Until it
+        //  arrives the server-side DynamicImage has a 0x0 source, its
+        //  DrawWorker sees an empty rcfSrc and emits NOTHING — so the video
+        //  surface (surScene) is never Surface_Draw'n into any RenderBuilder
+        //  and the client is never told where the video goes. Once it
+        //  arrives WMC draws surScene through the ordinary scene graph
+        //  (Surface_Draw → Visual_SetContent), which the existing
+        //  [PIP-BINDING] path turns into the video's screen rectangle —
+        //  fullscreen AND picture-in-picture, no heuristics.
+        // ============================================================
+        private struct VideoPoolCallback { public uint ObjCb; public uint CtxCb; }
+        private readonly System.Collections.Generic.Dictionary<uint, VideoPoolCallback>
+            _videoPoolCallbacks = new System.Collections.Generic.Dictionary<uint, VideoPoolCallback>();
+        private struct VideoInput {
+            public bool Valid;
+            public int Width, Height, AspectW, AspectH, FpsNum, FpsDen;
+        }
+        private VideoInput _lastVideoInput;
+
+        /// <summary>
+        /// Report the decoded video's format to WMC for every active video
+        /// instance (LocalVideoPoolCallback_OnInputChanged). Call when the
+        /// decoder learns / changes its frame size. Any thread.
+        /// </summary>
+        /// <param name="width">Coded frame width in pixels.</param>
+        /// <param name="height">Coded frame height in pixels.</param>
+        /// <param name="aspectW">Display aspect ratio numerator (e.g. 16).</param>
+        /// <param name="aspectH">Display aspect ratio denominator (e.g. 9).</param>
+        public void NotifyVideoInputChanged(int width, int height, int aspectW, int aspectH,
+                                            int fpsNum, int fpsDen) {
+            if (!_uiDispatcher.CheckAccess()) {
+                _uiDispatcher.BeginInvoke(new Action(() =>
+                    NotifyVideoInputChanged(width, height, aspectW, aspectH, fpsNum, fpsDen)));
+                return;
+            }
+            if (width <= 0 || height <= 0) return;
+            if (aspectW <= 0 || aspectH <= 0) { aspectW = width; aspectH = height; }
+            if (fpsNum <= 0 || fpsDen <= 0) { fpsNum = 25; fpsDen = 1; }
+            _lastVideoInput = new VideoInput {
+                Valid = true, Width = width, Height = height,
+                AspectW = aspectW, AspectH = aspectH, FpsNum = fpsNum, FpsDen = fpsDen,
+            };
+            foreach (var kv in _dynamicSurfaceByUid) {
+                if (kv.Value.IsVideo) SendVideoPoolInputChanged(kv.Value.PoolHandle);
+            }
+        }
+
+        /// <summary>
+        /// Send LocalVideoPoolCallback_OnInputChanged for one pool using the
+        /// last reported video input. Layout (44 B, payload byte order):
+        ///   _size (u32)=44, _msgid (i32)=1, _idObjectSubject (u32)=objcb,
+        ///   target (u32)=pool, sizeTargetPxl (i32 w, i32 h),
+        ///   sizeAspectRatioPxl (i32 w, i32 h), nFrameRateNumerator (u32),
+        ///   nFrameRateDenominator (u32), nFormat (u32 SurfaceFormat).
+        /// No-op until both the pool's owner callback and a video input are
+        /// known.
+        /// </summary>
+        private void SendVideoPoolInputChanged(uint poolHandle) {
+            if (!_lastVideoInput.Valid) return;
+            if (!_videoPoolCallbacks.TryGetValue(poolHandle, out var cb) || cb.ObjCb == 0 || cb.CtxCb == 0) return;
+            const uint SurfaceFormatYUY2 = 0x21100000;   // UI.Drawing.SurfaceFormat.YUY2
+            var vi = _lastVideoInput;
+            byte[] payload = new byte[44];
+            int p = 0;
+            WriteU32Payload(payload, ref p, 44);                 // _size
+            WriteU32Payload(payload, ref p, 1);                  // _msgid = 1 (OnInputChanged)
+            WriteU32Payload(payload, ref p, cb.ObjCb);           // _idObjectSubject = objcb
+            WriteU32Payload(payload, ref p, poolHandle);         // target
+            WriteU32Payload(payload, ref p, (uint)vi.Width);     // sizeTargetPxl
+            WriteU32Payload(payload, ref p, (uint)vi.Height);
+            WriteU32Payload(payload, ref p, (uint)vi.AspectW);   // sizeAspectRatioPxl
+            WriteU32Payload(payload, ref p, (uint)vi.AspectH);
+            WriteU32Payload(payload, ref p, (uint)vi.FpsNum);
+            WriteU32Payload(payload, ref p, (uint)vi.FpsDen);
+            WriteU32Payload(payload, ref p, SurfaceFormatYUY2);
+            _dumper?.OnEvent($"  -> LocalVideoPoolCallback_OnInputChanged pool=0x{poolHandle:X8} objcb=0x{cb.ObjCb:X8} ctxcb=0x{cb.CtxCb:X8} " +
+                             $"size=({vi.Width}x{vi.Height}) aspect=({vi.AspectW}:{vi.AspectH}) fps={vi.FpsNum}/{vi.FpsDen}");
+            _logger?.LogInfo($"[splash] LocalVideoPoolCallback_OnInputChanged sent pool=0x{poolHandle:X8} " +
+                             $"size=({vi.Width}x{vi.Height}) aspect=({vi.AspectW}:{vi.AspectH}) fps={vi.FpsNum}/{vi.FpsDen}");
+            SendIndividualMessageToServer(cb.CtxCb, payload);
+        }
+
         // ---------------- Video-family handle tracking ----------------
         //
         // The WMC server allocates its video surface, pool, and the
@@ -827,6 +1134,15 @@ namespace SoftSled.Components.Splash {
             public uint  PoolHandle;
             public int   VideoUid;
             public float DstX, DstY, DstW, DstH;
+            // Every Surface_Draw of the video surface into this builder:
+            // (source rect in video pixels, destination rect in visual-local
+            // pixels). One for Normal / Zoom / Stretch; ~90 thin vertical
+            // strips for the non-linear ("dynamic") zoom mode. Null when the
+            // draw carried no source rect (VideoPool_Draw / DrawGrid paths).
+            public System.Collections.Generic.List<VideoStripRaw> Strips;
+        }
+        private struct VideoStripRaw {
+            public float Sx, Sy, Sw, Sh, Dx, Dy, Dw, Dh;
         }
         private readonly System.Collections.Generic.Dictionary<uint, VideoDrawBinding>
             _videoDrawByRb = new System.Collections.Generic.Dictionary<uint, VideoDrawBinding>();
@@ -945,8 +1261,11 @@ namespace SoftSled.Components.Splash {
                 // a destroyed handle.
                 _dynamicSurfaceByUid.Clear();
                 _activeVideoInstanceCount = 0;
+                _videoPoolCallbacks.Clear();
+                _lastVideoInput = default(VideoInput);
                 _videoFamilyHighBytes.Clear();
                 _videoDrawByRb.Clear();
+                _videoDrawTargets.Clear();
                 _currentPipVisualHandle = 0;
                 _currentPipFit          = 0;
                 _currentPipRect         = Rect.Empty;
@@ -1091,6 +1410,7 @@ namespace SoftSled.Components.Splash {
                 DispatchBatchInner(payload);
             } finally {
                 _batchDepth--;
+                if (_batchDepth == 0) MarkVideoSceneDirty();
             }
         }
 
@@ -1549,6 +1869,7 @@ namespace SoftSled.Components.Splash {
                 _playingAnimations.Remove(destroyedAnim);
             }
             _videoDrawByRb.Remove(idObject);
+            RemoveVideoDrawTarget(idObject, "visual destroyed");
             ReportPipCandidateDeath(idObject);
             // If the destroyed object is the Visual we currently lock the
             // video element onto, reset the PiP state and broadcast an
@@ -2092,7 +2413,36 @@ namespace SoftSled.Components.Splash {
                                 // SetPosition / SetScale on this Visual
                                 // or any ancestor refreshes the video
                                 // rect and routes through SurfaceRouter.
-                                SetVideoBoundVisual(v, vd.PoolHandle, vd.VideoUid);
+                                _videoDrawTargets[v.Handle] = new VideoDrawTarget {
+                                    DstX = vd.DstX, DstY = vd.DstY, DstW = vd.DstW, DstH = vd.DstH,
+                                    PoolHandle = vd.PoolHandle, VideoUid = vd.VideoUid,
+                                    Strips = vd.Strips?.ToArray(),
+                                };
+                                if (_videoBoundVisualHandle == 0) {
+                                    SetVideoBoundVisual(v, vd.PoolHandle, vd.VideoUid);
+                                } else if (_videoBoundVisualHandle == v.Handle) {
+                                    // Same visual redrawn. A zoom-mode change
+                                    // keeps the destination and only changes the
+                                    // SOURCE crop, so the rect compares equal —
+                                    // force the notification so the new layout
+                                    // is picked up.
+                                    _videoBoundLastRect = Rect.Empty;
+                                    RefreshVideoRectIfRelevant(v, "[PIP-BINDING rebind]");
+                                } else {
+                                    SelectVideoBoundVisual("new video visual");
+                                }
+                                // Visual_SetContent CONSUMES the builder's
+                                // contents: WMC reuses the same RenderBuilder
+                                // for the next visuals in the batch (the PiP
+                                // frame, its shadow) without a Clear in
+                                // between. Left primed, every one of those
+                                // was taken for the video and the last one
+                                // (the 238x198 shadow) won.
+                                _videoDrawByRb.Remove(rbH);
+                            } else {
+                                // New content that is not the video: this
+                                // visual no longer carries it.
+                                RemoveVideoDrawTarget(v.Handle, "content replaced");
                             }
                             // ---- PiP-candidate sniffer (fallback) ----
                             // During active video playback, any Visual that
@@ -2308,7 +2658,7 @@ namespace SoftSled.Components.Splash {
                                                          $"rendered=({renRect.X:F0},{renRect.Y:F0} {renRect.Width:F0}x{renRect.Height:F0}) " +
                                                          $"aspect={aspect:F2} grad=0x{gradColor:X8} -- routing video to bottom-left PiP window");
                                         _dumper?.OnEvent($"      [PIP-CORNER-BIND] vis=0x{v.Handle:X8} rendered=({renRect.X:F0},{renRect.Y:F0} {renRect.Width:F0}x{renRect.Height:F0})");
-                                        SetVideoBoundVisual(v, 0u, 0);
+                                        if (!HasRealVideoPlacement) SetVideoBoundVisual(v, 0u, 0);
                                     } else if (aspectClass == "4:3" && v.AlphaByte > 0
                                                && inBottomLeft && mostlyOnScreen && gotRen) {
                                         // Broader bottom-left 4:3 box that ISN'T the
@@ -2494,8 +2844,13 @@ namespace SoftSled.Components.Splash {
                 // ---- XeDevice / Dx9Device-specific msgids ----
                 case 7: // XeDevice_CreateVideoPool — 2 cb fields + idNewSurface
                     if (rdr.Remaining >= 12) {
-                        rdr.ReadU32(); rdr.ReadU32(); // _priv_objcbOwner, _priv_ctxcbOwner
+                        // Owner callback (objcb, ctxcb): the address WMC expects
+                        // LocalVideoPoolCallback_* messages on for this pool —
+                        // see SendVideoPoolInputChanged.
+                        uint vpObjCb = rdr.ReadU32();
+                        uint vpCtxCb = rdr.ReadU32();
                         uint idNewVideo = rdr.ReadU32();
+                        _videoPoolCallbacks[idNewVideo] = new VideoPoolCallback { ObjCb = vpObjCb, CtxCb = vpCtxCb };
                         // Use SurfacePool kind as a stand-in — VideoPool's
                         // wire surface is similar (Allocate, CreateSurface,
                         // SetEmptyColor, ...). The pixel-format choice is
@@ -2516,7 +2871,7 @@ namespace SoftSled.Components.Splash {
                             _registry.RegisterObject(idNewVideo,
                                 new Objects.SplashSurfacePool(idNewVideo, "VideoPool"));
                         }
-                        _dumper?.OnEvent($"  XeDevice_CreateVideoPool -> pool=0x{idNewVideo:X8}");
+                        _dumper?.OnEvent($"  XeDevice_CreateVideoPool -> pool=0x{idNewVideo:X8} objcb=0x{vpObjCb:X8} ctxcb=0x{vpCtxCb:X8}");
                     }
                     break;
                 case 9: // XeDevice_CreateGradient — idNewGradient u32
@@ -2573,7 +2928,7 @@ namespace SoftSled.Components.Splash {
                         // the working build's outbound profile (both device
                         // acks self-gate on _deviceCallbackObj==0). Flip to
                         // false to restore.
-                        const bool SuppressDeviceCallbacks = true;
+                        const bool SuppressDeviceCallbacks = false;
                         if (!SuppressDeviceCallbacks) {
                             _deviceCallbackObj = objcb;
                             _deviceCallbackCtx = ctxcb;
@@ -3013,16 +3368,33 @@ namespace SoftSled.Components.Splash {
                         // bound Visual (its composed transform = the video rect)
                         // to the geometry tracker → SurfaceRouter.
                         if (TryGetVideoSurfaceUid(surf.Handle, out int vSurfUid, out uint vSurfPool)) {
-                            _videoDrawByRb[rbH] = new VideoDrawBinding {
-                                PoolHandle = vSurfPool,
-                                VideoUid   = vSurfUid,
-                                DstX = dx, DstY = dy, DstW = dw, DstH = dh,
-                            };
-                            _logger?.LogInfo($"[splash] VIDEO-SURFACE-DRAW uid={vSurfUid} surScene=0x{surf.Handle:X8} " +
-                                             $"rb=0x{rbH:X8} dst=({dx:F1},{dy:F1},{dw:F1},{dh:F1}) " +
-                                             $"— video placement via Surface_Draw; next Visual_SetContent pins the rect");
+                            // A builder can carry SEVERAL video draws before
+                            // the Visual_SetContent that consumes it (the
+                            // non-linear zoom mode sends ~90 strips), so
+                            // accumulate rather than overwrite. Dst* tracks the
+                            // union of the destinations.
+                            if (!_videoDrawByRb.TryGetValue(rbH, out var vdb) || vdb.Strips == null) {
+                                vdb = new VideoDrawBinding {
+                                    PoolHandle = vSurfPool,
+                                    VideoUid   = vSurfUid,
+                                    DstX = dx, DstY = dy, DstW = dw, DstH = dh,
+                                    Strips = new System.Collections.Generic.List<VideoStripRaw>(),
+                                };
+                                _videoDrawByRb[rbH] = vdb;
+                                // One app-log line per builder, not per strip.
+                                _logger?.LogInfo($"[splash] VIDEO-SURFACE-DRAW uid={vSurfUid} surScene=0x{surf.Handle:X8} " +
+                                                 $"rb=0x{rbH:X8} src=({sx:F1},{sy:F1},{sw:F1},{sh:F1}) dst=({dx:F1},{dy:F1},{dw:F1},{dh:F1})");
+                            } else if (dw > 0 && dh > 0 && vdb.DstW > 0 && vdb.DstH > 0) {
+                                float ux0 = Math.Min(vdb.DstX, dx), uy0 = Math.Min(vdb.DstY, dy);
+                                float ux1 = Math.Max(vdb.DstX + vdb.DstW, dx + dw);
+                                float uy1 = Math.Max(vdb.DstY + vdb.DstH, dy + dh);
+                                vdb.DstX = ux0; vdb.DstY = uy0; vdb.DstW = ux1 - ux0; vdb.DstH = uy1 - uy0;
+                            }
+                            vdb.Strips.Add(new VideoStripRaw {
+                                Sx = sx, Sy = sy, Sw = sw, Sh = sh, Dx = dx, Dy = dy, Dw = dw, Dh = dh,
+                            });
                             _dumper?.OnEvent($"    [VIDEO-SURFACE-DRAW] uid={vSurfUid} surScene=0x{surf.Handle:X8} " +
-                                             $"rb=0x{rbH:X8} dst=({dx:F1},{dy:F1},{dw:F1},{dh:F1})");
+                                             $"rb=0x{rbH:X8} src=({sx:F1},{sy:F1},{sw:F1},{sh:F1}) dst=({dx:F1},{dy:F1},{dw:F1},{dh:F1}) strip#{vdb.Strips.Count}");
                         }
                     }
                     break;
@@ -3947,6 +4319,7 @@ namespace SoftSled.Components.Splash {
             if (anim.CallbackObj != 0 && anim.CallbackCtx != 0 && !anim.OnCompleteFired) {
                 anim.OnCompleteFired = true;
                 SendAnimationOnComplete(anim, progress);
+                MarkVideoSceneDirty();
             }
             // Chain to the next animation if one was wired via
             // Animation_AddCompletionLink (spec §17.1).
@@ -4972,7 +5345,14 @@ namespace SoftSled.Components.Splash {
                     if (rdr.Remaining >= 4) {
                         int idNewBuf = rdr.ReadI32();
                         var sb = new Objects.SplashSoundBuffer((uint)idNewBuf, "SoundBuffer");
-                        if (rdr.Remaining >= 30) { // SoundHeader 22 + objcb 4 + ctxcb 4
+                        // SoundHeader is 24 B on the wire, not the 22 B the
+                        // spec's field list adds up to: the 18-byte
+                        // WAVEFORMATEX part is padded to a 4-byte boundary
+                        // before cbDataSize. Reading it as 22 B put the owner
+                        // pair 2 bytes off (objcb=0x26600000, ctxcb=0x00070000
+                        // instead of 7 / 1), so OnSoundBufferReady went to a
+                        // context that does not exist.
+                        if (rdr.Remaining >= 32) { // SoundHeader 24 + objcb 4 + ctxcb 4
                             int wFormatTag      = rdr.ReadU16();
                             int nChannels       = rdr.ReadU16();
                             int nSamplesPerSec  = (int)rdr.ReadU32();
@@ -4980,6 +5360,7 @@ namespace SoftSled.Components.Splash {
                             int nBlockAlign     = rdr.ReadU16();
                             int wBitsPerSample  = rdr.ReadU16();
                             int cbExtraData     = rdr.ReadU16();
+                            rdr.ReadU16();                          // alignment padding
                             uint cbDataSize     = rdr.ReadU32();
                             sb.FormatTag     = wFormatTag;
                             sb.Channels      = nChannels;
@@ -5456,6 +5837,10 @@ namespace SoftSled.Components.Splash {
                             if (entry.IsVideo) {
                                 _activeVideoInstanceCount--;
                                 if (_activeVideoInstanceCount < 0) _activeVideoInstanceCount = 0;
+                                // The reported input belonged to this media;
+                                // the next media's decoder reports afresh.
+                                _videoPoolCallbacks.Remove(entry.PoolHandle);
+                                if (_activeVideoInstanceCount == 0) _lastVideoInput = default(VideoInput);
                             }
                             // Clear the video-family tracking when the
                             // last active video instance closes — the
@@ -5486,6 +5871,7 @@ namespace SoftSled.Components.Splash {
                             // Binding-driven tracker cleanup: clear when
                             // the last active video instance closes.
                             if (_activeVideoInstanceCount == 0 && _videoBoundVisualHandle != 0) {
+                                _videoDrawTargets.Clear();
                                 ClearVideoBoundVisual("video instance closed");
                             }
                             _dumper?.OnEvent($"  DynamicSurfaceFactory_CloseInstance dsf=0x{obj.Handle:X8} uid={uid} " +
@@ -5535,6 +5921,9 @@ namespace SoftSled.Components.Splash {
                         _dumper?.OnEvent($"  DynamicSurfaceFactory_Create{kind}Instance dsf=0x{obj.Handle:X8} uid={uid} " +
                                          $"clsCtx=0x{clsCtx:X8} dev=0x{devOwner:X8} surface=0x{surScene:X8} pool=0x{poolScene:X8} " +
                                          $"activeVideoCount={_activeVideoInstanceCount}{vfamTrail}");
+                        // If the decoder already reported its format (it
+                        // normally reports after this), tell WMC now.
+                        if (isVideo) SendVideoPoolInputChanged(poolScene);
                     }
                     break;
                 default:

@@ -719,6 +719,11 @@ namespace SoftSledWPF.Components.Shell {
                 }
             });
             SplashHandler.AttachController(_splashController);
+            // Tell WMC the decoded video's size/aspect as soon as the decoder
+            // knows it. WMC will not place the video in its scene graph (and so
+            // never tells us the fullscreen / PiP rectangle) until it gets this.
+            _extSyncController.VideoInputChanged += (w, h, arW, arH, fpsN, fpsD) =>
+                _splashController?.NotifyVideoInputChanged(w, h, arW, arH, fpsN, fpsD);
 
             // Surface routing for DMCT OpenMedia. In GDI mode this is a
             // single-surface fallback; in RUI mode it ties the video

@@ -140,6 +140,13 @@ namespace SoftSled.Components.AudioVisual.Utilities {
 
         public event Action<int, int> OnFormatReady;
 
+        /// <summary>Raised when the decoded frame size is first known or changes:
+        /// (width, height, displayAspectW, displayAspectH, fpsNum, fpsDen).
+        /// Display aspect folds in the sample aspect ratio (so anamorphic SD
+        /// reports 16:9 / 4:3, not its coded shape). fps is 0/0 when the codec
+        /// doesn't signal it.</summary>
+        public event Action<int, int, int, int, int, int> OnVideoInputChanged;
+
         /// <summary>Per decoded frame: (yuv420pPtr, lumaStride, width, height,
         /// ptsMs, colorspace, colorRange). The pointer is packed yuv420p (Y w*h,
         /// then U/V cw*ch, tight strides); lumaStride == width. ptsMs is the
@@ -537,6 +544,18 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                 _packed = new byte[w * h + 2 * cw * ch];
                 try { OnFormatReady?.Invoke(w, h); }
                 catch (Exception ex) { _log?.LogError($"[libav-vpush] OnFormatReady threw: {ex.Message}"); }
+                try {
+                    // Display aspect = coded size × sample aspect ratio, reduced.
+                    long sarN = frame->sample_aspect_ratio.num > 0 ? frame->sample_aspect_ratio.num : 1;
+                    long sarD = frame->sample_aspect_ratio.den > 0 ? frame->sample_aspect_ratio.den : 1;
+                    long darW = w * sarN, darH = h * sarD;
+                    long a = darW, b = darH;
+                    while (b != 0) { long t = a % b; a = b; b = t; }
+                    if (a > 0) { darW /= a; darH /= a; }
+                    int fpsN = _ctx != null ? _ctx->framerate.num : 0;
+                    int fpsD = _ctx != null ? _ctx->framerate.den : 0;
+                    OnVideoInputChanged?.Invoke(w, h, (int)darW, (int)darH, fpsN, fpsD);
+                } catch (Exception ex) { _log?.LogError($"[libav-vpush] OnVideoInputChanged threw: {ex.Message}"); }
                 _log?.LogInfo($"[libav-vpush] packed yuv420p ready: {w}x{h} (src {fmt})");
             }
 

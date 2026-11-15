@@ -4,6 +4,7 @@ using SoftSled.Components.Splash;
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace SoftSled.Components.AudioVisual {
@@ -45,6 +46,12 @@ namespace SoftSled.Components.AudioVisual {
         // / beyond the WMC desktop. Null return → framebuffer not ready yet,
         // fall back to full canvas. Null provider → behave as before.
         private readonly Func<Rect?> _gdiDisplayRectProvider;
+
+        // Draws the video exactly as WMC laid it out (source crop →
+        // destination, one or many strips). Lives in the same canvas as the
+        // plain video Image and takes over from it whenever WMC supplies a
+        // layout; the Image remains the fallback (GDI mode, no layout yet).
+        private readonly VideoLayoutElement _layout;
 
         private int _currentSurfaceId = -1;
         private bool _subscribed;
@@ -89,6 +96,32 @@ namespace SoftSled.Components.AudioVisual {
             _logger  = logger;
             _dispatcher = canvas.Dispatcher;
             _gdiDisplayRectProvider = gdiDisplayRectProvider;
+
+            if (mode == WMCRenderMode.RUI && primary is System.Windows.Controls.Image img) {
+                _layout = new VideoLayoutElement(img) { Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+                Canvas.SetLeft(_layout, 0);
+                Canvas.SetTop(_layout, 0);
+                canvas.Children.Add(_layout);
+            }
+        }
+
+        /// <summary>Show WMC's own layout when it has one for the current
+        /// video, otherwise the plain Image fitted into its rectangle.</summary>
+        private void UpdateLayoutElement() {
+            if (_layout == null) return;
+            SplashController.VideoStrip[] strips = null;
+            bool have = _currentSurfaceId >= 0 && _splash != null && _splash.TryGetVideoLayout(out strips);
+            if (have) {
+                _layout.Width  = _canvas.ActualWidth;
+                _layout.Height = _canvas.ActualHeight;
+                _layout.SetStrips(strips);
+                _layout.Visibility  = Visibility.Visible;
+                _primary.Opacity    = 0;    // keep it laid out + bound, just not drawn
+            } else {
+                _layout.SetStrips(null);
+                _layout.Visibility  = Visibility.Collapsed;
+                _primary.Opacity    = 1;
+            }
         }
 
         /// <summary>
@@ -155,6 +188,7 @@ namespace SoftSled.Components.AudioVisual {
             }
             _currentSurfaceId = -1;
             _currentPipRect = Rect.Empty;
+            UpdateLayoutElement();
             RaiseVideoAboveUi(false);   // media closed → restore below-UI default
             if (_subscribed && _splash != null) {
                 _splash.SurfaceScreenRectChanged   -= OnSplashSurfaceRectChanged;
@@ -301,6 +335,7 @@ namespace SoftSled.Components.AudioVisual {
             Canvas.SetTop(_primary, 0);
             _primary.Width  = _canvas.ActualWidth;
             _primary.Height = _canvas.ActualHeight;
+            UpdateLayoutElement();
             _logger?.LogDebug($"[surface-router] SizeToCanvas → video element at (0,0) {_canvas.ActualWidth:F0}x{_canvas.ActualHeight:F0}");
             RaiseVideoAboveUi(false);   // fullscreen → below the UI (UI overlays)
         }
@@ -314,6 +349,7 @@ namespace SoftSled.Components.AudioVisual {
             Canvas.SetTop(_primary, rect.Y);
             _primary.Width  = rect.Width;
             _primary.Height = rect.Height;
+            UpdateLayoutElement();
             _logger?.LogDebug($"[surface-router] ApplyRect → video element at ({rect.X:F0},{rect.Y:F0}) {rect.Width:F0}x{rect.Height:F0}");
 
             // A genuine PiP box is small in BOTH dimensions (letterbox bars
@@ -323,6 +359,74 @@ namespace SoftSled.Components.AudioVisual {
                          && rect.Width  < _canvas.ActualWidth  * 0.70
                          && rect.Height < _canvas.ActualHeight * 0.70;
             RaiseVideoAboveUi(isPip);
+        }
+    }
+
+    /// <summary>
+    /// Paints the video the way WMC laid it out: each strip maps a part of
+    /// the frame (normalised source rectangle) onto a destination rectangle.
+    /// Normal / Zoom / Stretch are a single strip with different source
+    /// crops; the non-linear mode is ~90 thin vertical strips that stretch
+    /// the edges more than the centre.
+    ///
+    /// <para>It draws the SAME ImageSource the plain video Image is bound to
+    /// (D3DImage or WriteableBitmap), through ImageBrushes, so new frames
+    /// show up without re-rendering this element — it only re-renders when
+    /// the layout or the source object changes.</para>
+    /// </summary>
+    internal sealed class VideoLayoutElement : FrameworkElement {
+
+        private readonly System.Windows.Controls.Image _sourceImage;
+        private SplashController.VideoStrip[] _strips;
+
+        public VideoLayoutElement(System.Windows.Controls.Image sourceImage) {
+            _sourceImage = sourceImage;
+            // Strips share edges; aliased edges keep hairline seams from
+            // showing between neighbours.
+            RenderOptions.SetEdgeMode(this, EdgeMode.Aliased);
+            ClipToBounds = true;
+            // The session swaps Image.Source when the software presenter
+            // re-allocates its bitmap — follow it.
+            var dpd = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(
+                System.Windows.Controls.Image.SourceProperty, typeof(System.Windows.Controls.Image));
+            dpd?.AddValueChanged(_sourceImage, (s, e) => InvalidateVisual());
+        }
+
+        public void SetStrips(SplashController.VideoStrip[] strips) {
+            if (SameStrips(_strips, strips)) return;
+            _strips = strips;
+            InvalidateVisual();
+        }
+
+        private static bool SameStrips(SplashController.VideoStrip[] a, SplashController.VideoStrip[] b) {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) {
+                if (!Close(a[i].Source, b[i].Source, 1e-5) || !Close(a[i].Dest, b[i].Dest, 0.25)) return false;
+            }
+            return true;
+        }
+
+        private static bool Close(Rect x, Rect y, double eps) {
+            return Math.Abs(x.X - y.X) < eps && Math.Abs(x.Y - y.Y) < eps
+                && Math.Abs(x.Width - y.Width) < eps && Math.Abs(x.Height - y.Height) < eps;
+        }
+
+        protected override void OnRender(DrawingContext dc) {
+            var strips = _strips;
+            var src = _sourceImage.Source;
+            if (strips == null || src == null) return;
+            for (int i = 0; i < strips.Length; i++) {
+                Rect d = strips[i].Dest;
+                Rect s = strips[i].Source;
+                if (d.Width <= 0 || d.Height <= 0 || s.Width <= 0 || s.Height <= 0) continue;
+                var brush = new ImageBrush(src) {
+                    Viewbox      = s,
+                    ViewboxUnits = BrushMappingMode.RelativeToBoundingBox,
+                    Stretch      = Stretch.Fill,
+                };
+                dc.DrawRectangle(brush, null, d);
+            }
         }
     }
 }

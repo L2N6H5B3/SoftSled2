@@ -601,6 +601,11 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                     var p = _pacer;
                     return p != null && p.BufferedMs >= p.BackpressureTargetMs;
                 };
+                d.OnVideoInputChanged += (w, h, arW, arH, fpsN, fpsD) => {
+                    _log?.LogInfo($"[ext-sync] video input {w}x{h} aspect {arW}:{arH} fps {fpsN}/{fpsD}");
+                    try { VideoInputChanged?.Invoke(w, h, arW, arH, fpsN, fpsD); }
+                    catch (Exception ex) { _log?.LogError($"[ext-sync] VideoInputChanged threw: {ex.Message}"); }
+                };
                 d.OnFrame += (ptr, stride, w, h, ptsMs, colorspace, range) => {
                     // Capture the VIDEO sync origin from the first DECODED frame,
                     // NOT the first ARRIVED MAU (that was done in OnVideoMau). The
@@ -1428,6 +1433,13 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         // ============================================================
         //  Events
         // ============================================================
+
+        /// <summary>Decoded video format known/changed: (width, height,
+        /// displayAspectW, displayAspectH, fpsNum, fpsDen). Raised on the
+        /// video decode thread. The session forwards it to the Splash
+        /// controller, which reports it to WMC (LocalVideoPoolCallback_
+        /// OnInputChanged) so WMC places the video in its scene graph.</summary>
+        public event Action<int, int, int, int, int, int> VideoInputChanged;
 
         public event Action BufferingEnded;
         public event Action MediaEnded;
