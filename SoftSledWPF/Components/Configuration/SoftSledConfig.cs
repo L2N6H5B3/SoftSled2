@@ -48,6 +48,7 @@ namespace SoftSled.Components.Configuration {
         public bool LogDevCapsChannel = false;
         public bool LogMcxSessChannel = false;
         public bool LogAvCtrlChannel  = false;
+        public bool LogSsldCmdChannel = false;
         public bool LogRdpFastpath    = false;
         public bool LogRdpFps         = false;
         public bool LogAvPlayback     = true;
@@ -202,6 +203,16 @@ namespace SoftSled.Components.Configuration {
         // fields, so this round-trips in the config file automatically.
         public List<RemoteButtonBinding> RemoteButtonBindings = new List<RemoteButtonBinding>();
 
+        // Applications the WMC host may launch ON THIS PC via the SSLDCMD
+        // channel (the "SoftSled Apps" WMC add-in). Only entries in this list
+        // can ever be launched — the host picks by Id, never by path — so the
+        // host can't run arbitrary programs here. Managed on the Apps
+        // settings page. Empty by default.
+        public List<LaunchableApp> LaunchableApps = new List<LaunchableApp>();
+        // Show an "Apps" tile grid on SoftSled's own home screen, so the
+        // launchable apps can be started without connecting to Media Center.
+        public bool ShowAppsOnHome = true;
+
     }
 
     /// <summary>
@@ -215,5 +226,33 @@ namespace SoftSled.Components.Configuration {
         public string CommandKey;
         /// <summary>Captured HID usage as (reportId &lt;&lt; 16) | usage. -1 = unbound.</summary>
         public int UsageKey;
+    }
+
+    /// <summary>
+    /// A local application the WMC host may launch through SSLDCMD
+    /// (<c>apps</c> / <c>action name=app.launch</c>). Public fields + ctor for
+    /// XmlSerializer.
+    /// </summary>
+    public class LaunchableApp {
+        /// <summary>Stable short id the host uses to pick this app (8 hex chars).</summary>
+        public string Id;
+        /// <summary>Display name shown in Media Center.</summary>
+        public string Name;
+        /// <summary>Executable, shortcut (.lnk), script, or a URL (e.g. steam://…).</summary>
+        public string Path;
+        public string Arguments = "";
+        /// <summary>Blank = the executable's folder.</summary>
+        public string WorkingDirectory = "";
+        /// <summary>Minimize SoftSled while the app runs and bring it back when
+        /// the app exits (or the remote's Green button is pressed).</summary>
+        public bool MinimizeSoftSled = true;
+        /// <summary>Show on Media Center's Start menu ribbon ("SoftSled Apps"
+        /// strip). The strip holds 5 tiles: with more apps than fit, the first
+        /// 4 favourites plus an "All apps" tile. No favourites = first apps.</summary>
+        public bool Favourite = false;
+        /// <summary>User-chosen picture for the 16:9 Start-menu / All-apps
+        /// tile (any image; centre-cropped). Blank = generated from the
+        /// program's icon.</summary>
+        public string ThumbnailPath = "";
     }
 }

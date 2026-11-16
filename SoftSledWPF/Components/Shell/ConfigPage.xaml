@@ -198,6 +198,7 @@
                         <ListBoxItem x:Name="ItemAudio"     Content="Audio"/>
                         <ListBoxItem x:Name="ItemUi"        Content="UI"/>
                         <ListBoxItem x:Name="ItemRemote"    Content="Remote"/>
+                        <ListBoxItem x:Name="ItemApps"      Content="Apps"/>
                         <ListBoxItem x:Name="ItemDebugging" Content="Debugging"/>
                     </ListBox>
                 </Grid>
@@ -522,6 +523,54 @@
                 </Grid>
             </Grid>
 
+            <!-- ===== Apps sub-view ======================================= -->
+            <!-- Local applications the WMC "SoftSled Apps" add-in may launch
+                 on this PC (SSLDCMD app.launch). Rows built in BuildAppsRows. -->
+            <Grid x:Name="AppsView"
+                  Margin="100,150,80,60"
+                  Visibility="Collapsed">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="340"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Margin="0,26,40,0" VerticalAlignment="Top">
+                        <Button Style="{StaticResource SideActionButtonStyle}"
+                                Content="Back" Click="BtnBack_Click"/>
+                        <Button x:Name="BtnAppsAdd"
+                                Style="{StaticResource SideActionButtonStyle}"
+                                Content="Add application"
+                                Click="BtnAppsAdd_Click"/>
+                        <CheckBox x:Name="ChkAppsOnHome"
+                                  Style="{StaticResource WmcCheckBoxStyle}"
+                                  Margin="22,18,0,0"
+                                  Content="Apps on home screen"
+                                  Click="OnConfigChanged"/>
+                    </StackPanel>
+
+                    <Grid Grid.Column="1">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0"
+                                   Style="{StaticResource WmcBodyStyle}"
+                                   Foreground="{StaticResource WmcSubtleTextBrush}"
+                                   Margin="0,26,0,14" FontSize="15"
+                                   TextWrapping="Wrap"
+                                   Text="Applications listed here can be started on this PC from Media Center. Apps marked Show on Start menu appear on the Extender Apps row of the Start menu (up to four, plus an All apps tile when there are more); every app is under All apps and in Extras. Start menu changes appear the next time you connect. While an app runs, SoftSled steps aside until it closes or you press the remote's green Start button."/>
+                        <ScrollViewer Grid.Row="1"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      PanningMode="VerticalOnly"
+                                      Focusable="False">
+                            <StackPanel x:Name="AppsList" HorizontalAlignment="Stretch"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Grid>
+            </Grid>
+
             <!-- ===== Debugging sub-view =================================== -->
             <Grid x:Name="DebuggingView"
                   Margin="100,150,80,60"
@@ -555,6 +604,10 @@
                             <CheckBox x:Name="ChkLogAvCtrl"
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Include AvCtrl VirtualChannel logs"
+                                      Click="OnConfigChanged"/>
+                            <CheckBox x:Name="ChkLogSsldCmd"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="Include SSLDCMD (host command) VirtualChannel logs"
                                       Click="OnConfigChanged"/>
                             <CheckBox x:Name="ChkLogRdpFastpath"
                                       Style="{StaticResource WmcCheckBoxStyle}"

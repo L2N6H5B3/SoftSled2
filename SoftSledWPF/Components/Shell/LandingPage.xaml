@@ -28,6 +28,7 @@
                      KeyDown="MenuListBox_KeyDown"
                      MouseLeftButtonUp="MenuListBox_MouseLeftButtonUp">
                 <ListBoxItem x:Name="ItemStart"    Content="Start Extender" IsSelected="True"/>
+                <ListBoxItem x:Name="ItemApps"     Content="Apps"/>
                 <ListBoxItem x:Name="ItemSettings" Content="Settings"/>
                 <ListBoxItem x:Name="ItemQuit"     Content="Quit"/>
             </ListBox>

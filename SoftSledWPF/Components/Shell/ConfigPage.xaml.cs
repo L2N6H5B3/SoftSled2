@@ -21,7 +21,7 @@ namespace SoftSledWPF.Components.Shell {
     public partial class ConfigPage : UserControl {
 
         /// <summary>Sub-view currently visible. Used by ESC handler.</summary>
-        private enum View { Root, General, Pairing, Video, Audio, Ui, Remote, Debugging }
+        private enum View { Root, General, Pairing, Video, Audio, Ui, Remote, Apps, Debugging }
         private View _currentView = View.Root;
         private SoftSledConfig _config;
         private bool _suppressWrite;
@@ -277,6 +277,7 @@ namespace SoftSledWPF.Components.Shell {
                 case View.Audio:     return AudioView;
                 case View.Ui:        return UiView;
                 case View.Remote:    return RemoteView;
+                case View.Apps:      return AppsView;
                 case View.Debugging: return DebuggingView;
                 default:             return null;
             }
@@ -378,6 +379,8 @@ namespace SoftSledWPF.Components.Shell {
                 ChkLogDevCaps.IsChecked        = _config.LogDevCapsChannel;
                 ChkLogMcxSess.IsChecked        = _config.LogMcxSessChannel;
                 ChkLogAvCtrl.IsChecked         = _config.LogAvCtrlChannel;
+                ChkLogSsldCmd.IsChecked        = _config.LogSsldCmdChannel;
+                ChkAppsOnHome.IsChecked        = _config.ShowAppsOnHome;
                 ChkLogRdpFastpath.IsChecked    = _config.LogRdpFastpath;
                 ChkLogRdpFps.IsChecked         = _config.LogRdpFps;
                 ChkLogAvPlayback.IsChecked     = _config.LogAvPlayback;
@@ -417,6 +420,7 @@ namespace SoftSledWPF.Components.Shell {
             AudioView.Visibility     = view == View.Audio     ? Visibility.Visible : Visibility.Collapsed;
             UiView.Visibility        = view == View.Ui        ? Visibility.Visible : Visibility.Collapsed;
             RemoteView.Visibility    = view == View.Remote    ? Visibility.Visible : Visibility.Collapsed;
+            AppsView.Visibility      = view == View.Apps      ? Visibility.Visible : Visibility.Collapsed;
             DebuggingView.Visibility = view == View.Debugging ? Visibility.Visible : Visibility.Collapsed;
 
             // Uppercase page title shown beside the 'settings' watermark, like
@@ -443,6 +447,7 @@ namespace SoftSledWPF.Components.Shell {
                     case View.Audio:     BtnAudioSyncReset.Focus();  break;
                     case View.Ui:        ChkUiSounds.Focus();        break;
                     case View.Remote:    BtnRemoteReset.Focus();     break;
+                    case View.Apps:      BtnAppsAdd.Focus();         break;
                     case View.Debugging: ChkLogDevCaps.Focus();     break;
                 }
             }), System.Windows.Threading.DispatcherPriority.Input);
@@ -484,6 +489,7 @@ namespace SoftSledWPF.Components.Shell {
             else if (item == ItemAudio)      ShowView(View.Audio);
             else if (item == ItemUi)         ShowView(View.Ui);
             else if (item == ItemRemote)   { BuildRemoteRows(); ShowView(View.Remote); }
+            else if (item == ItemApps)     { BuildAppsRows(); ShowView(View.Apps); }
             else if (item == ItemDebugging)  ShowView(View.Debugging);
         }
 
@@ -530,6 +536,8 @@ namespace SoftSledWPF.Components.Shell {
             _config.LogDevCapsChannel       = ChkLogDevCaps.IsChecked == true;
             _config.LogMcxSessChannel       = ChkLogMcxSess.IsChecked == true;
             _config.LogAvCtrlChannel        = ChkLogAvCtrl.IsChecked == true;
+            _config.LogSsldCmdChannel       = ChkLogSsldCmd.IsChecked == true;
+            _config.ShowAppsOnHome          = ChkAppsOnHome.IsChecked == true;
             _config.LogRdpFastpath          = ChkLogRdpFastpath.IsChecked == true;
             _config.LogRdpFps               = ChkLogRdpFps.IsChecked == true;
             _config.LogAvPlayback           = ChkLogAvPlayback.IsChecked == true;
