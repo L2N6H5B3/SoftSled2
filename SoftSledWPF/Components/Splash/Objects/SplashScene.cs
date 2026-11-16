@@ -491,28 +491,21 @@ namespace SoftSled.Components.Splash.Objects {
         /// rendering around an explicit focus-window mask instead of
         /// a bit-pattern visibility heuristic.
         /// </summary>
-        /// <summary>
-        /// True when WMC cached this subtree off via ChangeDataBits with a
-        /// mask covering BOTH bits 0 and 2 (0x05) and a value clearing
-        /// them. Wire evidence (run 091349): page-instance containers get
-        /// `value=0x05 mask=0x05` on activation and exactly one
-        /// `value=0x00 mask=0x05` when the page is navigated away —
-        /// WITH NO SetVisible/SetAlpha — and the (atlas-era, page-caching)
-        /// WMC expects the renderer to stop showing the subtree. Only 26
-        /// such deactivations per session, each on a distinct page/instance
-        /// container; focus-only changes (mask=0x01) do NOT match, so the
-        /// old over-broad bit-pattern hide rules' false positives
-        /// (recorded-TV thumbnails etc.) are structurally excluded.
-        /// Cleared again if WMC reactivates the cached page
-        /// (value=0x05 mask=0x05).
-        /// </summary>
-        public bool DataBitsDeactivated { get; private set; }
-
+        /// <remarks>
+        /// The data bits are NOT a visibility signal. They are WMC's
+        /// hit-testing / input flags (ehshell Gadget.UpdateHitTestingFlags ->
+        /// SetRemoteVisualFlags(flags, mask 0x77): 0x11 = input enabled,
+        /// plus 0x06 / 0x60; 0x00700000 = debug flags). A "page-cache" rule
+        /// used to hide any subtree whose bits 0 and 2 were cleared together.
+        /// That was a workaround from when WMC ignored every renderer
+        /// callback and so never tore old pages down; it now does
+        /// (SetVisible / Destroy follow on their own), and the rule was
+        /// actively wrong: opening a modal dialog clears the flags on the
+        /// root containers (value=0 mask=0x00700077 = "no input behind the
+        /// dialog"), which blacked out the whole background.
+        /// </remarks>
         public double ComputeEffectiveOpacity() {
             if (!Visible) return 0.0;
-            // Page-cache hide rule — see DataBitsDeactivated. Opacity on
-            // the container hides the whole cached subtree in WPF.
-            if (DataBitsDeactivated) return 0.0;
             // The tint colour's alpha channel (Visual_SetColor high byte)
             // multiplies with the explicit SetAlpha byte. Default Color is
             // opaque White so untinted visuals are unaffected.
@@ -524,12 +517,6 @@ namespace SoftSled.Components.Splash.Objects {
         /// effective opacity + the bounds clip (bit 5 controls the clip).</summary>
         public void ApplyDataBits(uint value, uint mask) {
             DataBits = (DataBits & ~mask) | (value & mask);
-            // Page-cache activation/deactivation: only a change whose mask
-            // covers BOTH bits 0 and 2 counts (see DataBitsDeactivated).
-            if ((mask & 0x05u) == 0x05u) {
-                DataBitsDeactivated = (DataBits & 0x05u) == 0;
-            }
-            DrawingVisual.Opacity = ComputeEffectiveOpacity();
             // Bit 5 (0x20) governs whether the visual clips its children
             // to its own bounds. If the mask touched bit 5 — or if the
             // bit is on and a previous Size set deferred the clip — the
@@ -1513,13 +1500,7 @@ namespace SoftSled.Components.Splash.Objects {
             if (Stops.Count == 0) return;
             bool first = true;
             foreach (var s in Stops) {
-                double px;
-                switch (s.Relative) {
-                    case 1:  px = axisLen + s.Position; break;
-                    case 4:
-                    case 0:
-                    default: px = s.Position; break;
-                }
+                double px = StopBasePx(s, axisLen);
                 px += Offset;
                 if (first) { minPx = maxPx = px; first = false; }
                 else {
@@ -1581,13 +1562,7 @@ namespace SoftSled.Components.Splash.Objects {
             var coords = new (double Pixel, float Value)[Stops.Count];
             for (int i = 0; i < Stops.Count; i++) {
                 var s = Stops[i];
-                double px;
-                switch (s.Relative) {
-                    case 1:  px = axisLen + s.Position; break;   // from max corner
-                    case 4:  // global — best-effort treat as local-min
-                    case 0:
-                    default: px = s.Position; break;             // from min corner
-                }
+                double px = StopBasePx(s, axisLen);
                 coords[i] = (px + Offset, s.Value);
             }
             // Sort by pixel position so the gradient is monotone.
@@ -1688,14 +1663,40 @@ namespace SoftSled.Components.Splash.Objects {
         /// including <see cref="Offset"/>).
         /// </summary>
         private double ResolveStopPx(Stop s, double axisLen) {
-            double px;
+            return StopBasePx(s, axisLen) + Offset;
+        }
+
+        /// <summary>
+        /// Pixel position of a stop along the gradient axis, before
+        /// <see cref="Offset"/>, per the stop's <c>relative</c> space
+        /// (MS-RRSP2 §2.2.4.15.5):
+        /// <list type="bullet">
+        ///   <item>0 = the visual's logical rectangle min</item>
+        ///   <item>1 = the visual's logical rectangle max</item>
+        ///   <item>2 = the mesh's min extent</item>
+        ///   <item>3 = the mesh's max extent</item>
+        ///   <item>4 = global space</item>
+        /// </list>
+        /// The "mesh" is the geometry the gradient is drawn with. WMC uses
+        /// 2/3 for the trailing fade on truncated text (e.g. the recording
+        /// titles on the Scheduled page: <c>1@-30, 0@0</c>, both
+        /// <c>relative=3</c>), where the text is drawn stretch-to-visual, so
+        /// the mesh extent IS the visual's rectangle. We therefore resolve
+        /// 2/3 against the visual's bounds. Previously they fell through to
+        /// "absolute from min", which put that fade at x = -30..0 and masked
+        /// the whole title to transparent.
+        /// Global (4) is still treated as local-min: there is no
+        /// global-to-local transform available here.
+        /// </summary>
+        private static double StopBasePx(Stop s, double axisLen) {
             switch (s.Relative) {
-                case 1:  px = axisLen + s.Position; break;   // from max corner
-                case 4:  // global — best-effort local-min
-                case 0:
-                default: px = s.Position; break;             // from min corner
+                case 1:                                      // visual max
+                case 3:  return axisLen + s.Position;        // mesh max
+                case 0:                                      // visual min
+                case 2:                                      // mesh min
+                case 4:                                      // global (best effort)
+                default: return s.Position;
             }
-            return px + Offset;
         }
 
         /// <summary>

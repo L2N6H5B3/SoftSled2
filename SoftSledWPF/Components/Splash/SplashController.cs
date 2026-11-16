@@ -628,14 +628,6 @@ namespace SoftSled.Components.Splash {
             return ok;
         }
 
-        private static bool IsChainDeactivated(SplashVisual v) {
-            int guard = 0;
-            for (var n = v; n != null && guard++ < 64; n = n.Parent) {
-                if (n.DataBitsDeactivated) return true;
-            }
-            return false;
-        }
-
         /// <summary>
         /// Is the video in <paramref name="v"/> actually showing? Walks the
         /// ancestor chain: every visual must be Visible, not on a
@@ -648,7 +640,6 @@ namespace SoftSled.Components.Splash {
             int guard = 0;
             for (var n = v; n != null && guard++ < 64; n = n.Parent) {
                 if (!n.Visible) return false;
-                if (n.DataBitsDeactivated) return false;
                 if (n.AlphaByte == 0) return false;
                 if (fadingOut != null && fadingOut.Contains(n.Handle)) return false;
             }
@@ -805,21 +796,11 @@ namespace SoftSled.Components.Splash {
                 _dumper?.OnEvent($"    [PIP-OCCL-BASELINE] vis=0x{bound.Handle:X8} lcaDepth={_pipBaselineLcaDepth}");
             }
 
-            // Deterministic page-cache signal (checked every tick — cheap
-            // parent-chain walk): if any ancestor was deactivated via the
-            // mask-0x05 ChangeDataBits, the box's page has been cached off
-            // and the subtree is hidden — the video must leave the box NOW.
-            bool chainDeactivated = false;
-            int walkGuard = 0;
-            for (var n = bound; n != null && walkGuard++ < 64; n = n.Parent) {
-                if (n.DataBitsDeactivated) { chainDeactivated = true; break; }
-            }
-
-            // Secondary heuristic — occlusion check every ~15 frames
+            // Occlusion check every ~15 frames
             // (~250 ms): if the topmost hit at the box centre shares
             // ancestry with the bound box only near the scene root (well
             // shallower than at bind time), another page branch has been
-            // drawn over the box without a deactivation signal.
+            // drawn over the box.
             if (_pipBaselineLcaDepth >= 3 && --_pipOcclusionCountdown <= 0) {
                 _pipOcclusionCountdown = 15;
                 int cur = ComputeSharedAncestorDepthAtPoint(bound, r);
@@ -827,13 +808,13 @@ namespace SoftSled.Components.Splash {
                 _pipOcclusionStreak = occluded ? _pipOcclusionStreak + 1 : 0;
             }
 
-            // Route full canvas while covered/deactivated; keep the binding
-            // so a reactivation/uncover (or a fresh corner-bind, which
+            // Route full canvas while covered; keep the binding
+            // so an uncover (or a fresh corner-bind, which
             // replaces us) restores PiP.
-            bool suppress = chainDeactivated || _pipOcclusionStreak >= 3;
+            bool suppress = _pipOcclusionStreak >= 3;
             if (suppress != _pipOccludedRouted) {
                 _pipOccludedRouted = suppress;
-                string why = chainDeactivated ? "page deactivated (mask-0x05)" : "occluded by another page branch";
+                const string why = "occluded by another page branch";
                 if (suppress) {
                     _dumper?.OnEvent($"    [PIP-SUPPRESSED] vis=0x{bound.Handle:X8} {why} — routing video to full canvas (binding kept)");
                     _logger?.LogInfo($"[splash] PIP box 0x{bound.Handle:X8} {why} — video to full canvas");
@@ -2096,18 +2077,8 @@ namespace SoftSled.Components.Splash {
                     if (rdr.Remaining >= 8) {
                         uint nValue = rdr.ReadU32();
                         uint nMask  = rdr.ReadU32();
-                        bool wasDeactivated = v.DataBitsDeactivated;
                         v.ApplyDataBits(nValue, nMask);
                         _dumper?.OnEvent($"  Visual_ChangeDataBits value=0x{nValue:X8} mask=0x{nMask:X8} -> bits=0x{v.DataBits:X8}");
-                        // Page-cache lifecycle flips are rare (~26/session)
-                        // and high-signal — surface them loudly.
-                        if (v.DataBitsDeactivated != wasDeactivated) {
-                            string state = v.DataBitsDeactivated
-                                ? "DEACTIVATED (cached page — subtree hidden)"
-                                : "REACTIVATED (subtree shown)";
-                            _dumper?.OnEvent($"    [PAGE-CACHE] vis=0x{v.Handle:X8} {state}");
-                            _logger?.LogInfo($"[splash] PAGE-CACHE vis=0x{v.Handle:X8} {state}");
-                        }
                         // During active video, emit DataBits changes that
                         // touch bits OUTSIDE the well-known WMC envelope
                         // (row-container/active-flag at 0x00700077, plus
@@ -4763,7 +4734,7 @@ namespace SoftSled.Components.Splash {
                     // (Parent.PosX / GrandParent.PosX in
                     // ComputeEffectiveOpacity) were removed — effective
                     // opacity now depends only on Visible / AlphaByte /
-                    // Color / DataBitsDeactivated, none positional — so the
+                    // Color, none positional — so the
                     // former per-tick subtree walk was pure waste on the
                     // hottest (scroll) animation path.
                     break;
