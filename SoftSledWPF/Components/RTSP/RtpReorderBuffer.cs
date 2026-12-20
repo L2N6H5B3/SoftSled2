@@ -63,14 +63,33 @@ namespace SoftSled.Components.RTSP {
         // buffer stays single-threaded.
         private volatile bool _resetPending;
 
+        // Stale-packet guard. A PLAY response (TCP) can overtake the last few
+        // pre-seek RTP packets (UDP), which then look like the start of the new
+        // position. RTP-Info names the first seq of the new position, so after a
+        // reset anything older is dropped. The guard lifts at the first new
+        // packet, or after StaleGuardMs so a wrong RTP-Info seq can never mute a
+        // stream for longer than that.
+        private const int StaleGuardMs = 1000;
+        private int _pendingStartSeq = -1;     // published by RequestReset (-1 = unknown)
+        private int _pendingResetTick;
+        private int _guardSeq = -1;            // receive thread only; -1 = guard off
+        private int _guardTick;
+        private int _guardDropped;
+        private readonly Action _onReset;
+
         // Diagnostics (see MaybeLog).
         private long _delivered, _reorderedAbsorbed, _lateDropped, _forcedSkips, _lostPkts;
         private long _lastLogDelivered;
 
-        public RtpReorderBuffer(string name, Deliver deliver, Action<string> log) {
+        /// <param name="onReset">Optional; invoked on the receive thread when a
+        /// requested reset is honoured, before any new packet is delivered. Used
+        /// to clear the depacketizer's half-assembled data on the thread that
+        /// owns it.</param>
+        public RtpReorderBuffer(string name, Deliver deliver, Action<string> log, Action onReset = null) {
             _name = name;
             _deliver = deliver;
             _log = log;
+            _onReset = onReset;
         }
 
         /// <summary>Request a reset from ANY thread (seek / stream discontinuity).
@@ -78,7 +97,13 @@ namespace SoftSled.Components.RTSP {
         /// <see cref="Accept"/>, so the buffer stays single-threaded. The next
         /// packet re-seeds the expected sequence. (A big sequence jump also
         /// self-resyncs without this, but resetting drops stale pre-seek packets.)</summary>
-        public void RequestReset() { _resetPending = true; }
+        /// <param name="startSeq">First RTP seq of the new position (RTP-Info
+        /// <c>seq=</c>), or -1 if unknown. Older packets are dropped as stale.</param>
+        public void RequestReset(int startSeq = -1) {
+            _pendingStartSeq = startSeq;
+            _pendingResetTick = Environment.TickCount;
+            _resetPending = true;   // volatile write — publishes the two above
+        }
 
         public void Accept(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker) {
             if (_resetPending) {
@@ -86,6 +111,20 @@ namespace SoftSled.Components.RTSP {
                 for (int i = 0; i < _slots.Length; i++) { _slots[i].Present = false; _slots[i].Payload = null; }
                 _buffered = 0;
                 _init = false;
+                _guardSeq = _pendingStartSeq;
+                _guardTick = _pendingResetTick;
+                _guardDropped = 0;
+                _onReset?.Invoke();
+            }
+            if (_guardSeq >= 0) {
+                bool stale = (short)(seq - (ushort)_guardSeq) < 0;   // wrap-safe
+                bool expired = unchecked(Environment.TickCount - _guardTick) > StaleGuardMs;
+                if (stale && !expired) { _guardDropped++; return; }
+                if (_guardDropped > 0 || stale)
+                    _log?.Invoke($"[rtp-reorder] {_name}: dropped {_guardDropped} stale packet(s) from before " +
+                                 $"the position change (new start seq {_guardSeq}, first accepted {seq}" +
+                                 (stale ? ", guard TIMED OUT — RTP-Info seq looks wrong" : "") + ")");
+                _guardSeq = -1;
             }
             if (!_init) {
                 _init = true;

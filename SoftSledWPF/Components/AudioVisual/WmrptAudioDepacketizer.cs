@@ -118,6 +118,23 @@ namespace SoftSled.Components.AudioVisual {
         private static double NtpToSeconds(ulong ntp) =>
             (ntp >> 32) + (ntp & 0xFFFFFFFF) / 4294967296.0;
 
+        /// <summary>Drop any half-assembled MAU and forget the expected sequence
+        /// number, so data from before a seek is never joined to data after it.
+        /// Call on the receive thread. Audio counterpart of
+        /// WmrptVideoDepacketizer.ResetPostLossState.</summary>
+        public void ResetPostLossState() {
+            foreach (var kv in _streams) {
+                var s = kv.Value;
+                s.Fragments = null;
+                s.ExpectedNextSeq = null;
+                s.PendingPostLossFlag = false;
+                s.FirstFragmentSync = false;
+                s.FirstFragmentDiscont = false;
+                s.FirstFragmentEncrypt = false;
+                s.FirstFragmentTs = 0;
+            }
+        }
+
         public void ProcessWmrptPayload(byte[] rtpPayload, int rtpPayloadLength,
                                          uint rtpSsrc, ushort rtpSequenceNumber,
                                          uint rtpTimestamp, bool rtpMarker) {

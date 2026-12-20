@@ -193,6 +193,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             try { _log?.LogInfo("[av-policy] " + AvSyncPolicy.SelfTest().Replace("\n", " | ")); } catch { }
             _audContentDiag.Attach(log);
             _vidContentDiag.Attach(log);
+            _audioLeadIn = new AudioLeadInFilter(AcceptAudioMau, m => _log?.LogInfo(m));
         }
 
         /// <summary>Bind the session-owned video presenter (GPU or software).
@@ -352,6 +353,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         /// arrives — leaving the gate shut until the timeout fallback and throwing
         /// away seconds of audio in the meantime.</para></summary>
         private void ArmAnchorGate() {
+            // Every caller is a position change, which is when the server may
+            // send one leftover audio MAU (see AudioLeadInFilter).
+            _audioLeadIn.Arm();
             Interlocked.Exchange(ref _anchorMinRtpInfoGen, (_rtsp?.RtpInfoGeneration ?? 0) + 1);
             _seekGateTick = Environment.TickCount;
         }
@@ -372,6 +376,15 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             _audContentDiag.Sample(contentMs, (long)rtpTs * 1000L / _audioClockHz);
             // Discard pre-seek in-flight MAUs until the post-seek RTP-Info lands.
             if (Interlocked.Read(ref _firstAudioMauRtpRaw) < 0 && !AnchorGateOpen()) return;
+            // Straight through to AcceptAudioMau except just after a seek.
+            _audioLeadIn.Push(data, rtpTs, contentMs);
+        }
+
+        private readonly AudioLeadInFilter _audioLeadIn;
+
+        private void AcceptAudioMau(byte[] data, uint rtpTs, long contentMs) {
+            var decoder = _decoder;
+            if (decoder == null) return;
             long ptsMs = (long)rtpTs * 1000L / _audioClockHz;
             // Cancel any accumulated pause/resume Send-Time jump so this MAU lands
             // on the continuous timeline (see _resumePtsShiftMs). Applied before
@@ -393,7 +406,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // Stage B: carry the raw content time (unshifted — the content clock
             // doesn't jump on pause/seek, so it needs no _resumePtsShiftMs) so the
             // renderer can run its gap tracker + clock in content units.
-            _decoder.SubmitPacket(data, ptsMs, CurrentEpoch, contentMs);
+            decoder.SubmitPacket(data, ptsMs, CurrentEpoch, contentMs);
         }
 
         private void OnDecoderFormatReady() {
@@ -1553,6 +1566,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // New media gets a fresh RTSPClient (RtpInfoGeneration restarts at 0),
             // so clear the seek anchor-gate or it would block the new media.
             Interlocked.Exchange(ref _anchorMinRtpInfoGen, 0L);
+            _audioLeadIn.Disarm();
             // Reset rate so a prior media that ended in trick play doesn't make
             // the new media's first 1× Start look like a rate change (→ spurious
             // SetRate/re-baseline during the new open).
