@@ -254,13 +254,17 @@ namespace SoftSled.Components.RTSP {
             // deliver callbacks feed the depacketizer in strict sequence order;
             // the reorder log routes to the main log alongside [wmrpt-loss].
             videoReorder = new RtpReorderBuffer("video",
-                (payload, len, ssrc, seq, ts, marker) =>
-                    videoDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
+                (payload, len, ssrc, seq, ts, marker, pt) => {
+                    TrackVideoFormat(pt);
+                    videoDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker);
+                },
                 msg => { try { m_logger?.LogInfo(msg); } catch { } },
                 onReset: () => videoDepacketizer.ResetPostLossState());
             audioReorder = new RtpReorderBuffer("audio",
-                (payload, len, ssrc, seq, ts, marker) =>
-                    audioDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
+                (payload, len, ssrc, seq, ts, marker, pt) => {
+                    TrackAudioFormat(pt);
+                    audioDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker);
+                },
                 msg => { try { m_logger?.LogInfo(msg); } catch { } },
                 onReset: () => audioDepacketizer.ResetPostLossState());
             // Dump the WMRTP per-MAU timing fields (header ts vs Send Time vs
@@ -282,6 +286,7 @@ namespace SoftSled.Components.RTSP {
             videoDepacketizer.NalUnitReady += async (s, eventData) => {
                 // Discard encrypted MAUs — DRM is not supported.
                 if (eventData.Encrypted) return;
+                LogDiscontinuityFlag("video", eventData);
 
                 // Discard non-sync-point video MAUs after a packet loss until
                 // we hit an IDR. Otherwise the decoder gets P/B frames with a
@@ -354,6 +359,7 @@ namespace SoftSled.Components.RTSP {
             };
 
             audioDepacketizer.AudioDataReady += async (s, eventData) => {
+                LogDiscontinuityFlag("audio", eventData);
                 // PTS monitor (Layer 4f) + decoder-open stopwatch arm
                 // (Layer 4g(a)). See the symmetric block in
                 // videoDepacketizer.NalUnitReady above.
@@ -380,7 +386,7 @@ namespace SoftSled.Components.RTSP {
                         _externalAudioCodecFired = true;
                         string wc = _wireAudioCodec ?? "VND.MS.WM-MPA";
                         try {
-                            _externalAudioCodecCommit?.Invoke(BuildExternalAudioFormat(wc));
+                            _externalAudioCodecCommit?.Invoke(BuildExternalAudioFormat(wc, _audioPt));
                         } catch (Exception ex) {
                             Debug.WriteLine($"[ext-audio] codecCommit threw: {ex.Message}");
                         }
@@ -551,15 +557,23 @@ namespace SoftSled.Components.RTSP {
         /// non-null commit notification.
         /// </summary>
         private SoftSled.Components.AudioVisual.ExternalSync.ExternalAudioFormat
-            BuildExternalAudioFormat(string wireCodec) {
+            BuildExternalAudioFormat(string wireCodec, int payloadType) {
             var fmt = new SoftSled.Components.AudioVisual.ExternalSync.ExternalAudioFormat {
                 WireCodec = wireCodec,
             };
+            // One codec name covers several formats (live TV lists X-WMF-PF as
+            // 48k/44.1k, stereo/5.1 and LPCM), so use the entry for the payload
+            // type actually on the wire. Fall back to the name if it's missing.
+            bool havePt = wmfPayloadDataDict.TryGetValue(payloadType, out var ptEntry)
+                          && ptEntry != null && ptEntry.Type == MediaType.Audio
+                          && string.Equals(ptEntry.Codec, wireCodec, StringComparison.OrdinalIgnoreCase);
             foreach (var kv in wmfPayloadDataDict) {
                 var entry = kv.Value;
                 if (entry == null) continue;
+                if (havePt && !ReferenceEquals(entry, ptEntry)) continue;
                 if (entry.Type != MediaType.Audio) continue;
                 if (!string.Equals(entry.Codec, wireCodec, StringComparison.OrdinalIgnoreCase)) continue;
+                fmt.ClockHz = entry.ClockHz;
                 string fp = entry.FormatParameter ?? "";
                 // Parse the fmtp token list. Recognised keys:
                 //   layer=N (MPA family — MPEG audio layer 1/2/3)
@@ -1251,6 +1265,8 @@ namespace SoftSled.Components.RTSP {
             // codecs on its own RTP packets.
             _wireAudioCodec = null;
             _wireVideoCodec = null;
+            _audioPt = -1;
+            _videoPt = -1;
             _audioClockHz = 0;
             _videoClockHz = 0;
             System.Threading.Interlocked.Exchange(ref _firstVideoMauWirePtsRaw, -1L);
@@ -1973,6 +1989,69 @@ namespace SoftSled.Components.RTSP {
         }
 
 
+        // ---- Format tracking ----
+        // A live TV session can switch format mid-stream: WMC keeps the same RTSP
+        // session across a channel change and only the RTP payload type changes.
+        // Decoding the new channel with the old decoder gave white noise (MP2
+        // played as PCM) or a garbled picture (log 20261220-124908). These run on
+        // each stream's receive thread, in sequence order, and re-arm the codec
+        // commit so the consumer is told about the new format before its data.
+        private int _audioPt = -1;
+        private int _videoPt = -1;
+
+        private void TrackAudioFormat(int pt) {
+            if (pt == _audioPt) return;
+            if (!wmfPayloadDataDict.TryGetValue(pt, out var entry) || entry?.Codec == null) return;
+            LogFormat("audio", _audioPt, pt, entry);
+            bool changed = _audioPt >= 0;
+            _audioPt = pt;
+            if (!changed) return;
+            audioDepacketizer.ResetPostLossState();   // never join data across formats
+            lock (_commitLock) {
+                _wireAudioCodec = entry.Codec;
+                _audioClockHz = (uint)Math.Max(0, entry.ClockHz);
+            }
+            _externalAudioCodecFired = false;
+        }
+
+        private void TrackVideoFormat(int pt) {
+            if (pt == _videoPt) return;
+            if (!wmfPayloadDataDict.TryGetValue(pt, out var entry) || entry?.Codec == null) return;
+            LogFormat("video", _videoPt, pt, entry);
+            bool changed = _videoPt >= 0;
+            _videoPt = pt;
+            if (!changed) return;
+            videoDepacketizer.ResetPostLossState();
+            lock (_commitLock) {
+                _wireVideoCodec = entry.Codec;
+                _videoClockHz = (uint)Math.Max(0, entry.ClockHz);
+            }
+            _externalVideoCodecFired = false;
+        }
+
+        private void LogFormat(string stream, int oldPt, int newPt, WMFPayloadData entry) {
+            try {
+                m_logger?.LogInfo($"[format] {stream} " + (oldPt < 0 ? "is" : $"CHANGED from PT {oldPt} to") +
+                                  $" PT {newPt} ({entry.Codec}, clock {entry.ClockHz}Hz)");
+            } catch { }
+        }
+
+        // Does WMPNss set the WMRTP discontinuity flag at a channel change? Logged
+        // only, to find out. Loss-related ones are already in [wmrpt-loss].
+        private int _discontinuityFlagsLogged;
+        private void LogDiscontinuityFlag(string stream, EventData e) {
+            if (!e.Discontinuity || e.PostLoss || _discontinuityFlagsLogged >= 40) return;
+            _discontinuityFlagsLogged++;
+            try { m_logger?.LogInfo($"[format] {stream} discontinuity flag from server at content={e.ContentMs}ms"); } catch { }
+        }
+
+        // Packets we can't use, logged once per payload type.
+        private readonly HashSet<int> _unusablePtLogged = new HashSet<int>();
+        private void LogUnusablePayload(int pt, string why) {
+            lock (_unusablePtLogged) { if (!_unusablePtLogged.Add(pt)) return; }
+            try { m_logger?.LogError("[rtp] ignoring " + (pt < 0 ? "" : $"packets with payload type {pt}: ") + why); } catch { }
+        }
+
         // Lock-held caller. Either commits NOW if both codecs known, or
         // starts a 300ms safety-net timer that commits with whatever
         // codecs have been observed by then. (Audio-only sessions never
@@ -2100,7 +2179,23 @@ namespace SoftSled.Components.RTSP {
             }
         }
 
+        // These run on the UDP receive threads, where an unhandled exception ends
+        // the whole app — one malformed packet must never do that.
+        private int _badPacketsLogged;
+        private void LogBadPacket(string kind, Exception ex) {
+            if (System.Threading.Interlocked.Increment(ref _badPacketsLogged) > 20) return;
+            try { m_logger?.LogError($"[rtp] dropped a bad {kind} packet: {ex.GetType().Name}: {ex.Message}"); } catch { }
+        }
+
         private void Rtcp_HandleData(RtspData data_received, Rtsp.RtspChunkEventArgs e) {
+            try { Rtcp_HandleDataCore(data_received, e); } catch (Exception ex) { LogBadPacket("RTCP", ex); }
+        }
+
+        private void Rtp_HandleData(RtspData data_received, Rtsp.RtspChunkEventArgs e) {
+            try { Rtp_HandleDataCore(data_received, e); } catch (Exception ex) { LogBadPacket("RTP", ex); }
+        }
+
+        private void Rtcp_HandleDataCore(RtspData data_received, Rtsp.RtspChunkEventArgs e) {
             Debug.WriteLine("Received a RTCP message on channel " + data_received.Channel);
 
             // RTCP Packet
@@ -2113,7 +2208,7 @@ namespace SoftSled.Components.RTSP {
             // There can be multiple RTCP packets transmitted together. Loop ever each one
 
             long packetIndex = 0;
-            while (packetIndex < e.Message.Data.Length) {
+            while (packetIndex + 8 <= e.Message.Data.Length) {   // every RTCP header we read is 8 bytes
 
                 int rtcp_version = (e.Message.Data[packetIndex + 0] >> 6);
                 int rtcp_padding = (e.Message.Data[packetIndex + 0] >> 5) & 0x01;
@@ -2189,7 +2284,24 @@ namespace SoftSled.Components.RTSP {
             return;
         }
 
-        private void Rtp_HandleData(RtspData data_received, Rtsp.RtspChunkEventArgs e) {
+        // Drop packets from another stream at the start of a session: sessions
+        // reuse the same UDP ports, so a late packet from the previous one could
+        // arrive first. Stops checking once the right stream has been seen.
+        private bool _audioSsrcSeen, _videoSsrcSeen;
+        private bool IsForeignPacket(bool isAudio, uint ssrc) {
+            if (isAudio ? _audioSsrcSeen : _videoSsrcSeen) return false;
+            uint expected = isAudio ? _audioServerDataSsrc : _videoServerDataSsrc;
+            if (expected != 0 && ssrc != expected) {
+                LogUnusablePayload(isAudio ? -1 : -2, $"{(isAudio ? "audio" : "video")} from another session " +
+                                   $"(ssrc 0x{ssrc:X8}, expected 0x{expected:X8})");
+                return true;
+            }
+            if (isAudio) _audioSsrcSeen = true; else _videoSsrcSeen = true;
+            return false;
+        }
+
+        private void Rtp_HandleDataCore(RtspData data_received, Rtsp.RtspChunkEventArgs e) {
+            if (e.Message.Data == null || e.Message.Data.Length < 12) return;   // no full RTP header
 
             // RTP Packet Header
             // 0 - Version, P, X, CC, M, PT and Sequence Number
@@ -2252,6 +2364,13 @@ namespace SoftSled.Components.RTSP {
                     rtp_payload_end -= padCount;
             }
             int rtp_payload_len = rtp_payload_end - rtp_payload_start;
+            if (rtp_payload_len <= 0) return;
+
+            if (!wmfPayloadDataDict.TryGetValue(rtp_payload_type, out var ptEntry) || ptEntry?.Codec == null) {
+                LogUnusablePayload(rtp_payload_type, "not a format we know from the server's list");
+                return;
+            }
+            if (IsForeignPacket(data_received.Channel == audio_data_channel, rtp_ssrc)) return;
 
             // Handle Video with X-WMF-PF Payload
             if (data_received.Channel == video_data_channel && wmfPayloadDataDict[rtp_payload_type].Codec.Equals("X-WMF-PF")) {
@@ -2261,7 +2380,7 @@ namespace SoftSled.Components.RTSP {
                 UpdateRtcpSeqTracking(isAudio: false, (ushort)rtp_sequence_number);
                 // Marker bit propagated for cross-checking F-field fragmentation completion
                 // (WMRTP spec line 643).
-                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
                 return;
             }
 
@@ -2271,7 +2390,7 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
                 return;
             }
 
@@ -2291,7 +2410,18 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
+                return;
+            }
+
+            // Handle Audio with VND.MS.WM-AC3 Payload — same WMRTP wrapper as
+            // WM-MPA; the decoder side already supports it.
+            if (data_received.Channel == audio_data_channel && string.Equals(ptEntry.Codec, "VND.MS.WM-AC3", StringComparison.OrdinalIgnoreCase)) {
+                CommitAudioPipelineForWireCodec("VND.MS.WM-AC3");
+                byte[] rtp_payload = new byte[rtp_payload_len];
+                Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
+                UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
                 return;
             }
 
@@ -2305,7 +2435,7 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: false, (ushort)rtp_sequence_number);
-                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
                 return;
             }
 
@@ -2323,6 +2453,7 @@ namespace SoftSled.Components.RTSP {
                 // original RFC 2250 branch was missing it (audio-
                 // only MP3 sessions produced no audio as a result).
                 CommitAudioPipelineForWireCodec("MPA");
+                TrackAudioFormat(rtp_payload_type);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
                 if (rtp_payload_len <= 4) return;
                 // RFC 2250 §3.5: skip [16 bits MBZ][16 bits Frag_offset].
@@ -2339,7 +2470,7 @@ namespace SoftSled.Components.RTSP {
                 if (_externalAudioMauArrived != null) {
                     if (!_externalAudioCodecFired) {
                         _externalAudioCodecFired = true;
-                        try { _externalAudioCodecCommit?.Invoke(BuildExternalAudioFormat("MPA")); } catch (Exception ex) {
+                        try { _externalAudioCodecCommit?.Invoke(BuildExternalAudioFormat("MPA", rtp_payload_type)); } catch (Exception ex) {
                             Debug.WriteLine($"[ext-audio] codecCommit threw: {ex.Message}");
                         }
                     }
@@ -2379,12 +2510,12 @@ namespace SoftSled.Components.RTSP {
                                 $"firstBytes={BitConverter.ToString(rtp_payload, 0, Math.Min(24, rtp_payload_len))}");
                 }
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
                 return;
             }
 
             // If we get here, there is no Parser for this Payload Type
-            System.Diagnostics.Debug.WriteLine("No parser for RTP payload " + rtp_payload_type);
+            LogUnusablePayload(rtp_payload_type, $"no handler for {ptEntry.Codec}");
         }
 
         #endregion ############################################################

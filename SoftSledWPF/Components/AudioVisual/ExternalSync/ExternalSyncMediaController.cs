@@ -250,19 +250,39 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         //  Audio
         // ============================================================
 
+        // What the running audio decoder was opened with, so a commit that changes
+        // nothing that matters (e.g. MP2 mono ↔ stereo) leaves it alone.
+        private string _audioDecoderKey;
+
+        /// <summary>The wire format is known, or has changed mid-stream (a live TV
+        /// channel change). Runs on the audio receive thread before that format's
+        /// first data. The renderer is kept across a change: it is the master
+        /// clock and the playback position.</summary>
         private void OnAudioCodecCommitted(ExternalAudioFormat fmt) {
-            if (_decoder != null) return;
             if (fmt == null) {
                 _log?.LogError("[ext-sync] OnAudioCodecCommitted called with null fmt");
                 return;
             }
+            string key = AudioDecoderKey(fmt);
+            if (_decoder != null) {
+                if (key == _audioDecoderKey) return;
+                _log?.LogInfo($"[ext-sync] audio format changed mid-stream → {fmt}; replacing decoder");
+                var old = _decoder;
+                _decoder = null;
+                old.OnFormatReady -= OnDecoderFormatReady;
+                old.OnPcm         -= OnDecodedPcm;   // its closing flush must not reach the renderer
+                try { old.Dispose(); } catch { }
+            }
+            _audioDecoderKey = key;
             AVCodecID codecId;
             string wc = (fmt.WireCodec ?? "").ToUpperInvariant();
             // x-wmf-pf audio uses a 1 kHz RTP wire clock; WMA uses its rtpmap
             // clock (wma/1000/2 → 1 kHz too); wm-MPA / AC-3 use 90 kHz. This
             // must match the divisor used in OnAudioMau so the wire A/V offset
             // is computed in real milliseconds.
-            _audioClockHz = (wc == "X-WMF-PF" || wc == "WMA") ? 1000 : 90000;
+            // The SDP says so directly (AC3 is 48 kHz); the rule is the fallback.
+            _audioClockHz = fmt.ClockHz > 0 ? fmt.ClockHz
+                          : (wc == "X-WMF-PF" || wc == "WMA") ? 1000 : 90000;
             switch (wc) {
                 case "MPA":
                 case "VND.MS.WM-MPA":
@@ -330,12 +350,23 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // returns 0 (no backpressure) until the renderer is constructed.
                 _decoder.PcmBufferedMsProvider = () => _renderer?.BufferedMs ?? 0;
                 _decoder.Start();
+                if (_paused || Math.Abs(_lastRequestedRate - 1.0) >= 0.0001) _decoder.Pause();
                 _log?.LogInfo($"[ext-sync] audio decoder started: codec={codecId} ({fmt})" +
                               (isPcm ? $" PCM hints: rate={hintRate}Hz ch={hintChannels}" : ""));
             } catch (Exception ex) {
                 _log?.LogError($"[ext-sync] decoder init failed: {ex.Message}");
                 try { MediaFailed?.Invoke(ex); } catch { }
             }
+        }
+
+        private static string AudioDecoderKey(ExternalAudioFormat f) {
+            string wc = (f.WireCodec ?? "").ToUpperInvariant();
+            // Framed codecs carry rate/channels in the data; raw PCM and WMA don't.
+            bool selfDescribing = wc == "VND.MS.WM-MPA" || wc == "MPA" || wc == "VND.MS.WM-AC3";
+            return selfDescribing
+                ? $"{wc}/{(f.MpegLayer == 3 ? 3 : f.MpegLayer > 0 ? 2 : 0)}/{f.ClockHz}"
+                : $"{wc}/{f.ClockHz}/{f.SampleRateHint}/{f.ChannelsHint}/{f.BitsPerSampleHint}/" +
+                  $"{f.PcmBigEndian}/{f.BlockAlign}/{f.BitRate}";
         }
 
         /// <summary>True once it's safe to anchor on incoming MAUs. After a seek
@@ -369,6 +400,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         }
 
         private void OnAudioMau(byte[] data, uint rtpTs, long contentMs) {
+            NotePacketArrived();
             if (_decoder == null) return;
             // Content-clock survey BEFORE the anchor gate, so gated (discarded)
             // MAUs are surveyed too — whether the content clock keeps running
@@ -385,6 +417,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         private void AcceptAudioMau(byte[] data, uint rtpTs, long contentMs) {
             var decoder = _decoder;
             if (decoder == null) return;
+            CheckForStreamRestart(ref _lastAudioContentMs, contentMs, "sound");
             long ptsMs = (long)rtpTs * 1000L / _audioClockHz;
             // Cancel any accumulated pause/resume Send-Time jump so this MAU lands
             // on the continuous timeline (see _resumePtsShiftMs). Applied before
@@ -409,7 +442,106 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             decoder.SubmitPacket(data, ptsMs, CurrentEpoch, contentMs);
         }
 
+        // ----- Live TV channel changes -----
+        // WMC never announces a channel change: the old channel stops, then ~3.5s
+        // later the new one starts in the same session with the content clock
+        // carrying on, jumped forward by the gap. Left alone, the renderer filled
+        // that gap with silence AFTER having already sat silent through it, so the
+        // new channel's picture was held back ~5s (log 20261220-125614).
+        private const int StreamRestartJumpMs = 1000;
+        private const int AudioDryMs = 100;
+        private long _lastAudioContentMs = -1;   // newest content received per stream;
+        private long _lastVideoContentMs = -1;   // -1 = no reference
+        private readonly object _restartGate = new object();
+        private int _lastRestartTick;
+        // Old-channel video the server sends after the new channel's audio has
+        // started: dropped up to this content time. -1 = off.
+        private long _dropVideoUpToMs = -1;
+
+        /// <summary>Start afresh if a stream has jumped AND we had already run out
+        /// of sound. With audio still buffered it is an ordinary gap in a
+        /// recording, which the renderer's silence fill handles. Called on each
+        /// stream's receive thread; whichever restarts first does the work and the
+        /// other then has no reference to jump from.</summary>
+        private void CheckForStreamRestart(ref long lastContentMs, long contentMs, string what) {
+            if (contentMs < 0) return;
+            long last = Interlocked.Exchange(ref lastContentMs, contentMs);
+            if (last < 0) return;
+            long jump = contentMs - last;
+            if (Math.Abs(jump) < StreamRestartJumpMs) return;
+            lock (_restartGate) {
+                var r = _renderer;
+                if (r == null || r.IsHeld || r.BufferedMs >= AudioDryMs) return;
+                if (_paused || Math.Abs(_lastRequestedRate - 1.0) >= 0.0001) return;
+                if (_lastRestartTick != 0 && unchecked(Environment.TickCount - _lastRestartTick) < 500) return;
+                _lastRestartTick = Environment.TickCount;
+
+                _log?.LogInfo($"[ext-sync] stream restarted ({what} jumped {jump}ms after the sound ran dry) — " +
+                              "channel change or long dropout; starting afresh");
+                // Sound first: old-channel pictures may still be on their way.
+                // Picture first: this IS the new picture, so there is nothing to drop.
+                bool pictureFirst = what == "picture";
+                long oldVideoEnd = pictureFirst ? -1L : Interlocked.Read(ref _lastVideoContentMs);
+                ReBaselineSync("stream restart", expectRtpInfo: false);
+                if (oldVideoEnd >= 0) Interlocked.Exchange(ref _dropVideoUpToMs, oldVideoEnd + 500);
+                Interlocked.Exchange(ref lastContentMs, contentMs);
+                r.RestartPreroll();
+                // A new decoder rather than a flush: old-channel frames may be
+                // midway through the old one.
+                lock (_videoGate) {
+                    if (_videoDecoder != null) ReplaceVideoDecoder(_videoCodecId, _videoClockHz);
+                }
+            }
+        }
+
+        // ----- Black between channels -----
+        // With nothing arriving and nothing left to hear, show black instead of
+        // freezing on the old channel. Off while paused, in FF/RW, after the end
+        // of a recording, and after a seek until its data arrives (a seek empties
+        // the buffers on purpose).
+        private const int BlackAfterIdleMs = 1000;
+        // An empty buffer isn't silence yet: the sound card is still playing its
+        // last ~100ms, and the last old frames go with it. Going black before that
+        // let one of them reappear on top.
+        private const int BlackAfterDryMs = 300;
+        private int _dryPolls;
+        private const int BlackPollMs = 100;
+        private System.Threading.Timer _blackTimer;
+        private int _lastPacketTick;
+        private volatile bool _awaitingData;
+        private volatile bool _blackShown;
+        private volatile bool _endOfStream;
+
+        private void NotePacketArrived() {
+            _lastPacketTick = Environment.TickCount;
+            _awaitingData = false;
+            _blackShown = false;
+        }
+
+        private void ExpectNewData() {
+            _awaitingData = true;
+            _endOfStream = false;
+        }
+
+        private void CheckForBlack() {
+            if (_blackShown || _awaitingData || _endOfStream || _paused || !_playRequested || !_isOpen) return;
+            if (Math.Abs(_lastRequestedRate - 1.0) >= 0.0001) return;
+            var r = _renderer;
+            if (r == null || _videoDecoder == null || r.IsHeld || r.BufferedMs > 0) { _dryPolls = 0; return; }
+            if (++_dryPolls * BlackPollMs <= BlackAfterDryMs) return;
+            int idle = unchecked(Environment.TickCount - _lastPacketTick);
+            if (idle < BlackAfterIdleMs) return;
+            _blackShown = true;
+            _log?.LogInfo($"[ext-sync] no data for {idle}ms and nothing left to play — showing black");
+            try { _presenter?.Blank(); } catch { }
+        }
+
         private void OnDecoderFormatReady() {
+            if (_renderer != null) {
+                // Decoder replaced mid-stream; the renderer carries on.
+                _log?.LogInfo("[ext-sync] replacement audio decoder ready");
+                return;
+            }
             try {
                 // Start HELD so the renderer pre-rolls ~1s of audio before
                 // playing — the device then starts with a cushion instead of
@@ -547,7 +679,15 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
 
         private void OnVideoCodecCommitted(string wireCodec) {
             lock (_videoGate) {
-                if (_videoDecoder != null) return;
+                if (_videoDecoder != null) {
+                    // Known already, or changed mid-stream (a channel change).
+                    AVCodecID newId = MapWireCodec(wireCodec);
+                    int newHz = MapClockHz(wireCodec);
+                    if (newId == _videoCodecId && newHz == _videoClockHz) return;
+                    _log?.LogInfo($"[ext-sync] video format changed mid-stream → {wireCodec} ({newId}); replacing decoder");
+                    ReplaceVideoDecoder(newId, newHz);
+                    return;
+                }
                 if (_presenter == null) {
                     _log?.LogError("[ext-sync] video committed but no presenter attached — " +
                                    "video will not render.");
@@ -556,6 +696,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 AVCodecID id = MapWireCodec(wireCodec);
                 int clockHz = MapClockHz(wireCodec);
                 _videoClockHz = clockHz;
+                _videoCodecId = id;
                 // Codec trim starts at 0. With the B57 content clock (the normal
                 // case) no per-codec residual exists — the honest master clock +
                 // timestamp-faithful audio feed made every recording sync at the
@@ -604,6 +745,35 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 UpdateSyncOffset();
                 StartAvTimingDiag();
 
+                if (!StartVideoDecoder(id, clockHz)) {
+                    try { _pacer?.Dispose(); } catch { }
+                    _pacer = null;
+                    return;
+                }
+                _log?.LogInfo($"[ext-sync] video decoder started: wireCodec={wireCodec} " +
+                              $"→ {id} clockHz={clockHz}");
+            }
+        }
+
+        private AVCodecID _videoCodecId;
+        private volatile LibAvVideoPushDecoder _retiredVideoDecoder;
+
+        /// <summary>Swap the video decoder mid-stream. The pacer and presenter
+        /// carry on. Hold <see cref="_videoGate"/>.</summary>
+        private void ReplaceVideoDecoder(AVCodecID id, int clockHz) {
+            var old = _videoDecoder;
+            _retiredVideoDecoder = old;   // its closing flush must not reach the pacer
+            _videoDecoder = null;
+            try { old?.Dispose(); } catch { }
+            _videoCodecId = id;
+            _videoClockHz = clockHz;
+            _videoIsH264 = (id == AVCodecID.AV_CODEC_ID_H264);
+            if (StartVideoDecoder(id, clockHz) && _paused) _videoDecoder?.Pause();
+        }
+
+        /// <summary>Create, wire up and start the video decoder. Hold
+        /// <see cref="_videoGate"/>.</summary>
+        private bool StartVideoDecoder(AVCodecID id, int clockHz) {
                 var d = new LibAvVideoPushDecoder(id, clockHz, _log);
                 // Backpressure: decode at the pacer's (audio-slaved) drain rate,
                 // not H.264's bursty ~100fps delivery. The threshold tracks the
@@ -620,6 +790,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                     catch (Exception ex) { _log?.LogError($"[ext-sync] VideoInputChanged threw: {ex.Message}"); }
                 };
                 d.OnFrame += (ptr, stride, w, h, ptsMs, colorspace, range) => {
+                    if (ReferenceEquals(_retiredVideoDecoder, d)) return;
                     // Capture the VIDEO sync origin from the first DECODED frame,
                     // NOT the first ARRIVED MAU (that was done in OnVideoMau). The
                     // pacer anchors pts0 on the first decoded frame; post-seek the
@@ -662,14 +833,11 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 try {
                     d.Start();
                     _videoDecoder = d;
-                    _log?.LogInfo($"[ext-sync] video decoder started: wireCodec={wireCodec} " +
-                                  $"→ {id} clockHz={clockHz}");
+                    return true;
                 } catch (Exception ex) {
                     _log?.LogError($"[ext-sync] video decoder start failed: {ex.Message}");
-                    try { _pacer?.Dispose(); } catch { }
-                    _pacer = null;
+                    return false;
                 }
-            }
         }
 
         private void OnVideoMau(byte[] data, uint rtpTs, long contentMs) {
@@ -680,8 +848,21 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // a non-decodable P/B frame that the decoder skips, so anchoring the
             // offset here used a different origin than the pacer and skewed sync.
             // Content-clock survey BEFORE the gate — see OnAudioMau.
+            NotePacketArrived();
+            bool gated = Interlocked.Read(ref _firstVideoMauRtpRaw) < 0 && !AnchorGateOpen();
+            if (contentMs >= 0) {
+                long dropTo = Interlocked.Read(ref _dropVideoUpToMs);
+                if (dropTo >= 0) {
+                    if (contentMs <= dropTo) return;   // tail of the old channel
+                    Interlocked.CompareExchange(ref _dropVideoUpToMs, -1L, dropTo);
+                }
+                // Not while gated: a leftover from before a skip would become the
+                // reference, and the skip's own first picture would then look like
+                // a channel change (log 20261221-030217, 03:07:51).
+                if (!gated) CheckForStreamRestart(ref _lastVideoContentMs, contentMs, "picture");
+            }
             _vidContentDiag.Sample(contentMs, (long)rtpTs * 1000L / _videoClockHz);
-            if (Interlocked.Read(ref _firstVideoMauRtpRaw) < 0 && !AnchorGateOpen()) return;
+            if (gated) return;
             // Cancel any accumulated pause/resume Send-Time jump (see
             // _resumePtsShiftMs) at the source. The decoder derives PTS from the
             // raw rtpTs, so we shift rtpTs itself — converting the ms shift into
@@ -1123,6 +1304,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                         _log?.LogInfo($"[ext-sync] resume PTS shift += {pausedMs}ms (cumulative {total}ms) — cancelling Send-Time pause gap at source");
                     }
                 }
+                ExpectNewData();
                 try { _rtsp?.Play(-1L, _lastRequestedRate); }
                 catch (Exception ex) { _log?.LogError($"[ext-sync] resume PLAY failed: {ex.Message}"); }
                 _log?.LogInfo("[ext-sync] resume from pause — bare PLAY (Scale, no Range); timeline continues, buffers kept");
@@ -1212,6 +1394,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // and purges the pipeline while the gate is still shut, so the gate
                 // opens exactly when this seek's RTP-Info lands — with nothing stale
                 // left to latch.
+                ExpectNewData();
                 ReBaselineSync($"seek to {(long)position.TotalMilliseconds}ms");
                 _rtsp?.Play(startMs: (long)position.TotalMilliseconds, rate: _lastRequestedRate);
             } catch (Exception ex) { _log?.LogError($"[ext-sync] RTSP seek failed: {ex.Message}"); }
@@ -1272,7 +1455,15 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             Interlocked.Exchange(ref _vidContentRefWireMs, -1L);
         }
 
-        private void ReBaselineSync(string reason) {
+        private void ForgetLastContent() {
+            Interlocked.Exchange(ref _lastAudioContentMs, -1L);
+            Interlocked.Exchange(ref _lastVideoContentMs, -1L);
+            Interlocked.Exchange(ref _dropVideoUpToMs, -1L);
+        }
+
+        /// <param name="expectRtpInfo">False when the server restarted the stream by
+        /// itself (channel change): there is no PLAY, so no RTP-Info to wait for.</param>
+        private void ReBaselineSync(string reason, bool expectRtpInfo = true) {
             // A seek RECOMPUTES the offset (unlike trick-play, which keeps it):
             // each seek lands at a new point with new lead-in, so the offset
             // genuinely differs. Correctness now relies on the video origin being
@@ -1288,7 +1479,8 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // BEFORE sending the PLAY so the generation snapshot is the pre-PLAY
             // one and the gate reopens on this position's own RTP-Info.
             BumpSyncEpoch(reason);
-            ArmAnchorGate();
+            if (expectRtpInfo) ArmAnchorGate();
+            else Interlocked.Exchange(ref _anchorMinRtpInfoGen, 0L);
             _syncFinalized = false;
             Interlocked.Exchange(ref _firstAudioMauRtpRaw, -1L);
             Interlocked.Exchange(ref _firstVideoMauRtpRaw, -1L);
@@ -1301,6 +1493,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             Interlocked.Exchange(ref _resumePtsShiftMs, 0L);
             Interlocked.Exchange(ref _pauseStartMs, -1L);
             ResetContentRefs();   // new position = new content anchors
+            ForgetLastContent();
             MarkContentDiscontinuity(reason);
             // The estimator still runs for diagnostics; reset it so its logged
             // fit restarts cleanly at the new position (we don't act on it).
@@ -1358,6 +1551,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             Interlocked.Exchange(ref _resumePtsShiftMs, 0L);
             Interlocked.Exchange(ref _pauseStartMs, -1L);
             ResetContentRefs();   // new position = new content anchors
+            ForgetLastContent();
             MarkContentDiscontinuity("trick-play exit → 1×");
             try { _rtsp?.ResetCorrespondenceEstimator(); } catch { }
             // Drop the trick-play audio backlog (deep coded queue + PCM buffer)
@@ -1393,6 +1587,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // stalls. Switch the pacer to free-run so the (fast-PTS) video keeps
             // updating; return to audio-slaved at 1x.
             _pacer?.SetFreeRun(!normal);
+            ExpectNewData();
             if (!normal) {
                 // Entering trick play: WMC stops sending audio, but our decode
                 // reservoir (the deep backpressure queue) still holds buffered
@@ -1468,6 +1663,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         // Surface it as MediaEnded; the AVCTRL handler maps that to the
         // MS-DMCT END_OF_MEDIA event so WMC tears down / advances.
         private void OnRtspEndOfStream() {
+            _endOfStream = true;
             _log?.LogInfo("[ext-sync] RTSP EndOfStream → MediaEnded");
             try { MediaEnded?.Invoke(); } catch { }
         }
@@ -1547,6 +1743,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             Interlocked.Exchange(ref _firstAudioMauWirePtsMs, -1L);
             Interlocked.Exchange(ref _firstVideoMauWirePtsMs, -1L);
             ResetContentRefs();
+            ForgetLastContent();
+            _retiredVideoDecoder = null;
+            _awaitingData = false; _blackShown = false; _endOfStream = false;
             // New media = a brand-new content timeline (both clocks restart), so
             // tell the survey it's expected. Without this the media change scored
             // a false DRIFT STEP, inflating the very metric we're using to judge
@@ -1614,6 +1813,10 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         // into the clock or the offset.
         private void StartAvTimingDiag() {
             if (_avTimingTimer != null) return;
+            _lastPacketTick = Environment.TickCount;
+            _blackTimer = new System.Threading.Timer(
+                _ => { try { CheckForBlack(); } catch { } }, null, BlackPollMs, BlackPollMs);
+            _dryPolls = 0;
             _avTimingTick = 0;
             try {
                 _avTimingTimer = new System.Threading.Timer(
@@ -1623,6 +1826,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         }
 
         private void StopAvTimingDiag() {
+            var b = _blackTimer;
+            _blackTimer = null;
+            if (b != null) { try { b.Dispose(); } catch { } }
             var t = _avTimingTimer;
             _avTimingTimer = null;
             if (t != null) { try { t.Dispose(); } catch { } }
