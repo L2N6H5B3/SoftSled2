@@ -194,12 +194,21 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         /// frames aren't presented.</summary>
         public void Reanchor() {
             lock (_gate) {
+                _stillPending = true;
                 _pts0 = long.MinValue;
                 _started = false;
                 while (_queue.Count > 0) { Recycle(_queue.Dequeue().Buf); }
                 _bufBytes = 0;
             }
         }
+
+        // Show the first frame of a new position as a still while it waits for
+        // the sound to reach it. The server starts video at a keyframe, which can
+        // be well after the audio (6.2s at the start of one recording, up to 2.2s
+        // after a skip); until then the screen showed black or the OLD position.
+        // Display only: the frame stays queued and is released on time as normal,
+        // so sync is unaffected. Set at start and by Reanchor; one shot.
+        private bool _stillPending = true;
 
         private long _released;
         private long _underflows;
@@ -339,6 +348,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                 if (_paused) { Thread.Sleep(5); continue; }
 
                 Frame? due = null;
+                Frame? still = null;
                 // Diagnostic snapshot for the once-per-second log line.
                 bool sSlaved = false; long sMaster = 0, sAnchor = 0, sOffset = 0, sElapsed = 0;
                 int sQueue = 0; long sBufSpan = 0; bool sFreeRun = false;
@@ -519,26 +529,28 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                         // the snapshot was already taken above the if/else.
                         sElapsed = elapsed; sQueue = _queue.Count;
                     }
+
+                    if (due != null) {
+                        _stillPending = false;   // normal playback got there first
+                    } else if (_stillPending && _queue.Count > 0) {
+                        // Copy it: the queued buffer may be recycled by a seek
+                        // while we present outside the lock.
+                        _stillPending = false;
+                        var head = _queue.Peek();
+                        head.Buf = (byte[])head.Buf.Clone();
+                        still = head;
+                    }
+                }
+
+                if (still != null) {
+                    PresentFrame(still.Value);
+                    _log?.LogInfo($"[pacer] showing first frame (pts={still.Value.PtsMs}ms) as a still " +
+                                  "until the sound reaches it");
                 }
 
                 if (due != null) {
                     var f = due.Value;
-                    var gch = GCHandle.Alloc(f.Buf, GCHandleType.Pinned);
-                    try {
-                        // Convert the packed yuv420p frame to BGRA (into the
-                        // converter's own native scratch), then present. The pin
-                        // only needs to last for the conversion (which reads the
-                        // pinned YUV); _present then copies the BGRA scratch
-                        // synchronously (D3D SubmitFrame copies into its staging).
-                        IntPtr bgra = _converter.Convert(gch.AddrOfPinnedObject(), f.W, f.H, f.Colorspace, f.Range);
-                        if (bgra != IntPtr.Zero) {
-                            _present(bgra, _converter.Stride, f.W, f.H);
-                        }
-                    } catch (Exception ex) {
-                        _log?.LogError($"[pacer] present threw: {ex.Message}");
-                    } finally {
-                        gch.Free();
-                    }
+                    PresentFrame(f);
                     RecordRelease();
                     Recycle(f.Buf);
                     Interlocked.Increment(ref _released);
@@ -564,6 +576,25 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                         $"drift={_lastReleasedElapsed - sElapsed}ms q={sQueue} bufSpan={sBufSpan}ms " +
                         $"rel/s={relD} drop/s={drpD} under/s={undD}");
                 }
+            }
+        }
+
+        private void PresentFrame(Frame f) {
+            var gch = GCHandle.Alloc(f.Buf, GCHandleType.Pinned);
+            try {
+                // Convert the packed yuv420p frame to BGRA (into the
+                // converter's own native scratch), then present. The pin
+                // only needs to last for the conversion (which reads the
+                // pinned YUV); _present then copies the BGRA scratch
+                // synchronously (D3D SubmitFrame copies into its staging).
+                IntPtr bgra = _converter.Convert(gch.AddrOfPinnedObject(), f.W, f.H, f.Colorspace, f.Range);
+                if (bgra != IntPtr.Zero) {
+                    _present(bgra, _converter.Stride, f.W, f.H);
+                }
+            } catch (Exception ex) {
+                _log?.LogError($"[pacer] present threw: {ex.Message}");
+            } finally {
+                gch.Free();
             }
         }
 

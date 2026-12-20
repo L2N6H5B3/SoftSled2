@@ -256,11 +256,13 @@ namespace SoftSled.Components.RTSP {
             videoReorder = new RtpReorderBuffer("video",
                 (payload, len, ssrc, seq, ts, marker) =>
                     videoDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
-                msg => { try { m_logger?.LogInfo(msg); } catch { } });
+                msg => { try { m_logger?.LogInfo(msg); } catch { } },
+                onReset: () => videoDepacketizer.ResetPostLossState());
             audioReorder = new RtpReorderBuffer("audio",
                 (payload, len, ssrc, seq, ts, marker) =>
                     audioDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
-                msg => { try { m_logger?.LogInfo(msg); } catch { } });
+                msg => { try { m_logger?.LogInfo(msg); } catch { } },
+                onReset: () => audioDepacketizer.ResetPostLossState());
             // Dump the WMRTP per-MAU timing fields (header ts vs Send Time vs
             // Correspondence NTP↔RTP vs Decode/Presentation/NPT) for the first
             // few MAUs to the always-on diag log, so we can see which timeline
@@ -1835,11 +1837,14 @@ namespace SoftSled.Components.RTSP {
         /// hit before this fix landed.
         /// </summary>
         private void ParseRtpInfoAndAnchorMuxer(string rtpInfo) {
+            // First RTP seq of the new position per stream (-1 = not given).
+            int audioStartSeq = -1, videoStartSeq = -1;
             foreach (string entry in rtpInfo.Split(',')) {
                 string trimmed = entry.Trim();
                 bool isAudio = false, isVideo = false;
                 uint rtptime = 0;
                 bool haveRtptime = false;
+                int startSeq = -1;
                 foreach (string param in trimmed.Split(';')) {
                     string p = param.Trim();
                     if (p.StartsWith("url=", StringComparison.OrdinalIgnoreCase)) {
@@ -1858,8 +1863,17 @@ namespace SoftSled.Components.RTSP {
                             rtptime = t;
                             haveRtptime = true;
                         }
+                    } else if (p.StartsWith("seq=", StringComparison.OrdinalIgnoreCase)) {
+                        if (ushort.TryParse(p.Substring("seq=".Length).Trim(),
+                                            System.Globalization.NumberStyles.Integer,
+                                            System.Globalization.CultureInfo.InvariantCulture,
+                                            out ushort sq)) {
+                            startSeq = sq;
+                        }
                     }
                 }
+                if (isAudio) audioStartSeq = startSeq;
+                else if (isVideo) videoStartSeq = startSeq;
                 if (!haveRtptime) continue;
                 if (isAudio) {
                     // Store the audio play-point RTP timestamp for the
@@ -1869,13 +1883,6 @@ namespace SoftSled.Components.RTSP {
                 } else if (isVideo) {
                     // Store the video play-point RTP timestamp for the offset.
                     System.Threading.Interlocked.Exchange(ref _videoRtpInfoRtptime, rtptime);
-                    // On a mid-session PLAY (seek / trick play) the
-                    // depacketizer's sequence tracker would otherwise see
-                    // the new server stream as a long stretch of packet
-                    // loss and gate-keep MAUs until the next IDR. Clear it
-                    // so the first post-PLAY frame is accepted. Harmless on
-                    // the first PLAY (nothing to reset).
-                    try { videoDepacketizer?.ResetPostLossState(); } catch { }
                     RtcpDiagLog($"rtp-info VIDEO rtptime={rtptime}");
                 } else {
                     RtcpDiagLog($"rtp-info UNKNOWN-URL entry='{trimmed}'");
@@ -1886,15 +1893,24 @@ namespace SoftSled.Components.RTSP {
             // on the new position's first MAUs. Without this they stayed latched
             // from the initial play (only Stop() cleared them) and every post-seek
             // offset recompute reused the initial position's content offset.
-            // Safe ordering: RTP is interleaved on the same TCP stream, so any
-            // stale pre-seek MAU arrives BEFORE this response parse and cannot
-            // re-latch after the reset.
+            // RTP is UDP, so stale pre-seek packets CAN still arrive after this
+            // response; the reorder buffers' stale guard (below) drops them.
             System.Threading.Interlocked.Exchange(ref _firstAudioContentMs, -1L);
             System.Threading.Interlocked.Exchange(ref _firstVideoContentMs, -1L);
-            // Drop any pre-seek packets held in the reorder buffers so the new
-            // position starts clean (thread-safe: honoured on the UDP thread).
-            try { videoReorder?.RequestReset(); } catch { }
-            try { audioReorder?.RequestReset(); } catch { }
+            // Start the new position clean (thread-safe: honoured on each UDP
+            // thread). Drops packets held for reordering, drops late arrivals from
+            // before startSeq, and resets both depacketizers — otherwise the
+            // sequence jump reads as a long run of loss (video withheld until the
+            // next IDR) and half-assembled data could join across the seek.
+            //
+            // The late arrivals matter: a single old AUDIO packet accepted here
+            // became the audio sync origin, so the A/V offset came out ~3s too
+            // large — video raced ahead and ~3s of good audio was trimmed as
+            // "overlap" after every skip (log 20261220-130228).
+            // MUST stay before the generation bump below, which opens the
+            // controller's anchor gate.
+            try { videoReorder?.RequestReset(videoStartSeq); } catch { }
+            try { audioReorder?.RequestReset(audioStartSeq); } catch { }
             // Bump generation so the controller knows the post-seek play-point
             // timestamps are now available and it can safely re-anchor.
             System.Threading.Interlocked.Increment(ref _rtpInfoGeneration);
