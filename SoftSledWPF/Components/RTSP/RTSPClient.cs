@@ -3461,8 +3461,9 @@ namespace SoftSled.Components.RTSP {
         // <configured-log-dir>/rtsp/softsled-rtcp-debug.log so we have ground-truth
         // visibility into the timer/guards/sends — independent of Debug.WriteLine.
         private System.IO.StreamWriter _rtcpDiagLog;
+        // Only with the RTSP wire dump on: it writes ~27 lines a second.
         private void RtcpDiagInit() {
-            if (_rtcpDiagLog != null) return;
+            if (_rtcpDiagLog != null || !SoftSled.Components.Diagnostics.RtspWireDumper.IsEnabled) return;
             try {
                 string path = System.IO.Path.Combine(ResolveRtspDiagDir(),
                                                      TagFileName("softsled-rtcp-debug.log"));

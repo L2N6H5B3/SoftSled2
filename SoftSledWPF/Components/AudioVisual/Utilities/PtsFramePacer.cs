@@ -63,6 +63,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         private readonly Queue<Frame> _queue = new Queue<Frame>();
         private readonly Stack<byte[]> _pool = new Stack<byte[]>();
         private int _bufBytes;
+        private long _newestPtsMs;   // PtsMs of the last frame queued
 
         // Packed yuv420p byte count for a w×h frame: Y plane w*h plus U and V
         // planes cw*ch each (cw=(w+1)/2, ch=(h+1)/2). This is what a queued frame
@@ -231,24 +232,20 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             get {
                 lock (_gate) {
                     if (_queue.Count < 2) return 0;
-                    var arr = _queue.ToArray();
-                    long span = arr[arr.Length - 1].PtsMs - arr[0].PtsMs;
+                    long span = _newestPtsMs - _queue.Peek().PtsMs;
                     return span < 0 ? 0 : (span > 65535 ? 65535 : (int)span);
                 }
             }
         }
 
-        /// <summary>Target decode depth for the video decoder's backpressure: fill
-        /// the decoded-frame buffer to here but no further, so it stays BELOW the
-        /// drop-NEW cap (<see cref="_maxBufferMs"/>). A FIXED threshold breaks for
-        /// small offsets — maxBuffer=250+2000+|offset|, so e.g. offset 379 →
-        /// maxBuffer 2629; a 3000ms fixed high-water never engages, the bursty
-        /// decoder overflows the buffer, the overflow drops FUTURE frames, and
-        /// video freezes. Tracking maxBuffer−margin keeps backpressure effective
-        /// at every offset.</summary>
-        public int BackpressureTargetMs {
-            get { lock (_gate) { int t = _maxBufferMs - 500; return t < 1000 ? 1000 : t; } }
-        }
+        /// <summary>How much decoded video to hold; the decoder waits beyond this
+        /// and the rest stays compressed in its input queue. Decoded 1080p is
+        /// ~3 MB a frame, so holding the whole buffer decoded cost ~580 MB at
+        /// 50 fps. Must stay well below the drop-NEW cap (<see cref="_maxBufferMs"/>,
+        /// never under 2250 ms), or the bursty decoder overflows it and video
+        /// freezes. Total buffering is unchanged: the server is told decoded +
+        /// compressed.</summary>
+        public int BackpressureTargetMs => 1000;
 
         public long Released   => Interlocked.Read(ref _released);
         public long Underflows => Interlocked.Read(ref _underflows);
@@ -321,17 +318,20 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                     return;
                 }
 
-                byte[] buf = (_pool.Count > 0 && _pool.Peek().Length >= need)
+                // Frame size changed (channel change): the old buffers are no use.
+                if (_pool.Count > 0 && _pool.Peek().Length != need) _pool.Clear();
+                byte[] buf = _pool.Count > 0
                              ? _pool.Pop() : new byte[need];
                 Marshal.Copy(src, buf, 0, need);
                 _queue.Enqueue(new Frame { Buf = buf, Stride = stride, W = w, H = h, PtsMs = ptsMs,
                                            Colorspace = colorspace, Range = range });
+                _newestPtsMs = ptsMs;
                 _bufBytes += need;
 
                 // Free-run / self-clocked: keep latest-wins by dropping oldest
                 // if the buffer overruns its time bound.
                 while (_queue.Count > 1 &&
-                       (_queue.ToArray()[_queue.Count - 1].PtsMs - _queue.Peek().PtsMs) > _maxBufferMs) {
+                       (_newestPtsMs - _queue.Peek().PtsMs) > _maxBufferMs) {
                     var old = _queue.Dequeue();
                     _bufBytes -= old.Buf.Length;
                     Recycle(old.Buf);
@@ -340,8 +340,28 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             }
         }
 
+        // Windows rounds Sleep up to its ~15.6ms tick unless asked for better, so
+        // 50 fps frames came out 16 or 32ms apart instead of 20. Ask for 1ms, but
+        // only while frames are flowing: it costs battery.
+        [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
+        [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint ms);
+        private const int PreciseTimerIdleMs = 2000;
+        private bool _preciseTimer;   // release thread only
+        private void SetPreciseTimer(bool on) {
+            if (on == _preciseTimer) return;
+            _preciseTimer = on;
+            try { if (on) timeBeginPeriod(1); else timeEndPeriod(1); } catch { }
+        }
+
         private void Loop() {
+            try { ReleaseLoop(); } finally { SetPreciseTimer(false); }
+        }
+
+        private void ReleaseLoop() {
             while (!_stop) {
+                if (_preciseTimer && (_paused ||
+                        _diagClock.Elapsed.TotalMilliseconds - _lastReleaseMs > PreciseTimerIdleMs))
+                    SetPreciseTimer(false);
                 // Paused: hold without releasing, dropping, or counting
                 // underflows. Queued frames stay put; resume continues against
                 // the master clock (which is also frozen while paused).
@@ -382,8 +402,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                     sOffset = Interlocked.Read(ref _syncOffsetMs);
                     sQueue = _queue.Count;
                     if (_queue.Count > 0) {
-                        var arrS = _queue.ToArray();
-                        sBufSpan = arrS[arrS.Length - 1].PtsMs - arrS[0].PtsMs;
+                        sBufSpan = _newestPtsMs - _queue.Peek().PtsMs;
                     }
                     if (_queue.Count == 0) {
                         if (_started) Interlocked.Increment(ref _underflows);
@@ -552,6 +571,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                     var f = due.Value;
                     PresentFrame(f);
                     RecordRelease();
+                    SetPreciseTimer(true);
                     Recycle(f.Buf);
                     Interlocked.Increment(ref _released);
                 } else {
@@ -612,11 +632,12 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             }
         }
 
-        // Pool cap: a small ring of reusable frame buffers to avoid per-frame LOH
-        // allocation. Kept low (3) — the queue itself holds the working set, so a
-        // deep idle pool is just retained RAM. At yuv420p a 1080p buffer is ~3 MB,
-        // so 3 pooled ≈ 9 MB worst case.
-        private const int PoolCap = 3;
+        // Pool cap: about one full queue (BackpressureTargetMs at 50 fps). A skip or
+        // FF empties the queue and refills it at once; with only 3 buffers kept,
+        // each one left ~150 MB of 1080p buffers for the garbage collector and
+        // memory peaked over 1 GB (log 20261221-035553). Queue and pool trade the
+        // same buffers, so this adds little in steady playback.
+        private const int PoolCap = 60;
 
         private void Recycle(byte[] buf) {
             lock (_gate) {

@@ -777,9 +777,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 var d = new LibAvVideoPushDecoder(id, clockHz, _log);
                 // Backpressure: decode at the pacer's (audio-slaved) drain rate,
                 // not H.264's bursty ~100fps delivery. The threshold tracks the
-                // pacer's offset-dependent drop cap (BackpressureTargetMs) so it
-                // engages at every offset — a fixed threshold missed small offsets
-                // (maxBuffer < threshold) and the burst overflowed → frozen video.
+                // pacer's BackpressureTargetMs, which is always below its drop cap.
                 d.ShouldBackpressure = () => {
                     var p = _pacer;
                     return p != null && p.BufferedMs >= p.BackpressureTargetMs;
@@ -1597,6 +1595,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // reservoir + clears the PCM buffer so audio restarts clean.
                 try { _renderer?.Pause(); } catch { }
                 try { _decoder?.Pause(); } catch { }
+                // Drop the undecoded 1x video too, or it would race past on screen
+                // before the first FF/RW pictures.
+                if (Math.Abs(prevRate - 1.0) < 0.0001) { try { _videoDecoder?.Flush(); } catch { } }
             }
             // Reaching here with normal=true means we were in trick play (prev
             // rate ≠ 1×) and are returning to 1× — that lands at a NEW position
