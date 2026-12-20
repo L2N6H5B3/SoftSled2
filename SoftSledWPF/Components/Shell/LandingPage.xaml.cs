@@ -6,9 +6,11 @@ using System.Windows.Input;
 
 namespace SoftSledWPF.Components.Shell {
     /// <summary>
-    /// Top-level shell page. Three actions:
+    /// Top-level shell page. Actions:
     ///   * Start Extender — pair-then-connect (or jump straight to session
     ///                      if already paired).
+    ///   * Apps — tile grid of the launchable apps (hidden when
+    ///            ShowAppsOnHome is off).
     ///   * Settings — open the nested config page.
     ///   * Quit — close the application.
     /// Remote-friendly: arrow keys move selection in the ListBox, Enter
@@ -16,6 +18,7 @@ namespace SoftSledWPF.Components.Shell {
     /// </summary>
     public partial class LandingPage : UserControl {
         public event EventHandler StartExtenderRequested;
+        public event EventHandler AppsRequested;
         public event EventHandler SettingsRequested;
         public event EventHandler QuitRequested;
 
@@ -31,6 +34,16 @@ namespace SoftSledWPF.Components.Shell {
             StatusText.Text = config.IsPaired
                 ? $"Paired with {config.RdpLoginHost}"
                 : "Not paired — choose Start Extender to begin";
+
+            // With tray mode on, this item folds the window to the tray rather
+            // than exiting (the tray's Exit item is the real quit), so label it
+            // honestly. Re-read here — Loaded fires on every re-entry — so
+            // toggling the setting in Settings updates the label on return.
+            ItemQuit.Content = config.MinimizeToTray ? "Close to tray" : "Quit";
+
+            ItemQuit.Visibility = config.ShowCloseOption ? Visibility.Visible : Visibility.Collapsed;
+            ItemApps.Visibility = config.ShowAppsOnHome ? Visibility.Visible : Visibility.Collapsed;
+            if (!config.ShowAppsOnHome && MenuListBox.SelectedItem == ItemApps) MenuListBox.SelectedItem = ItemStart;
 
             // Ensure the menu has keyboard focus when the page appears so
             // arrow keys work without the user having to click first.
@@ -62,6 +75,7 @@ namespace SoftSledWPF.Components.Shell {
 
         private void Activate(ListBoxItem item) {
             if (item == ItemStart)         StartExtenderRequested?.Invoke(this, EventArgs.Empty);
+            else if (item == ItemApps)     AppsRequested?.Invoke(this, EventArgs.Empty);
             else if (item == ItemSettings) SettingsRequested?.Invoke(this, EventArgs.Empty);
             else if (item == ItemQuit)     QuitRequested?.Invoke(this, EventArgs.Empty);
         }

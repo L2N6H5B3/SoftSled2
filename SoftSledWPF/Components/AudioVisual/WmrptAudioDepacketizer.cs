@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 
@@ -43,6 +43,10 @@ namespace SoftSled.Components.AudioVisual {
         private const int F_LAST_FRAGMENT   = 2;
         private const int F_COMPLETE_MAU    = 3;
 
+        // Type-4 payload extension: first 8 bytes (LE) = B57532D6, a 10 MHz (100 ns)
+        // file-global content clock → content-ms (the shared cross-stream timeline).
+        private const int EXT_TYPE_CONTENT  = 4;
+
         private class StreamState {
             public List<byte[]> Fragments;
             public ushort?      ExpectedNextSeq;
@@ -50,6 +54,7 @@ namespace SoftSled.Components.AudioVisual {
             public bool         FirstFragmentDiscont;
             public bool         FirstFragmentEncrypt;
             public uint         FirstFragmentTs;
+            public long         FirstFragmentContentMs;
             public bool         PendingPostLossFlag;
         }
 
@@ -61,6 +66,34 @@ namespace SoftSled.Components.AudioVisual {
         /// the first few MAUs' timing fields so audio and video Correspondence
         /// NTP timelines can be compared for a stable cross-stream A/V offset.</summary>
         public Action<string> DiagLog;
+
+        /// <summary>Loss/corruption sink routed to the MAIN application log —
+        /// see WmrptVideoDepacketizer.WarnLog. Audio loss matters as much as
+        /// video here: a dropped audio MAU shows up downstream as a content gap
+        /// the renderer fills with silence, which looks identical to a server
+        /// delivery stall unless the loss itself is logged.</summary>
+        public Action<string> WarnLog;
+
+        /// <summary>Total loss/corruption events since construction.</summary>
+        public long WarnCount => System.Threading.Interlocked.Read(ref _warnCount);
+        private long _warnCount;
+        // Split loss accounting (see the sequence-gap check): packets genuinely
+        // missing vs packets that merely arrived out of order.
+        private long _seqLost, _seqReordered;
+        /// <summary>Packets confirmed missing (sum of positive sequence gaps).</summary>
+        public long PacketsLost => System.Threading.Interlocked.Read(ref _seqLost);
+        /// <summary>Out-of-order / duplicate arrivals — NOT loss.</summary>
+        public long PacketsReordered => System.Threading.Interlocked.Read(ref _seqReordered);
+        private const int WarnVerboseLimit = 200;
+        private const int WarnThrottleEvery = 100;
+
+        private void Warn(string msg) {
+            Trace.WriteLine(msg);
+            long n = System.Threading.Interlocked.Increment(ref _warnCount);
+            if (n > WarnVerboseLimit && (n % WarnThrottleEvery) != 0) return;
+            try { WarnLog?.Invoke($"{msg} [total={n}]"); } catch { }
+        }
+
         /// <summary>Per-MAU timing sample for the Correspondence-offset
         /// cross-check: (NTP seconds, header RTP timestamp raw). See
         /// WmrptVideoDepacketizer.TimingSample.</summary>
@@ -77,6 +110,11 @@ namespace SoftSled.Components.AudioVisual {
             (uint)((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
         private static ulong ReadU64(byte[] b, int o) =>
             ((ulong)ReadU32(b, o) << 32) | ReadU32(b, o + 4);
+        private static ulong ReadU64LE(byte[] b, int o) {
+            ulong v = 0;
+            for (int i = 7; i >= 0; i--) v = (v << 8) | b[o + i];
+            return v;
+        }
         private static double NtpToSeconds(ulong ntp) =>
             (ntp >> 32) + (ntp & 0xFFFFFFFF) / 4294967296.0;
 
@@ -91,9 +129,16 @@ namespace SoftSled.Components.AudioVisual {
                 ushort expected = stream.ExpectedNextSeq.Value;
                 if (rtpSequenceNumber != expected) {
                     int gap = unchecked((short)(rtpSequenceNumber - expected));
-                    Trace.WriteLine($"WMRTP Audio: SN gap on SSRC {rtpSsrc} — expected {expected}, got {rtpSequenceNumber} (delta {gap})");
+                    // A POSITIVE delta is genuine loss (packets missing). A
+                    // NEGATIVE delta is a late/reordered (or duplicate) packet —
+                    // the data did arrive, just out of order. Both are handled
+                    // identically below (behaviour unchanged), but they are
+                    // labelled and counted apart: conflating them overstates the
+                    // loss rate, and only true loss can cause visual artifacting.
+                    if (gap > 0) _seqLost += gap; else _seqReordered++;
+                    Warn($"WMRTP Audio: SN {(gap > 0 ? "LOSS" : "REORDER")} on SSRC {rtpSsrc} — expected {expected}, got {rtpSequenceNumber} (delta {gap}; lostPkts={_seqLost} reordered={_seqReordered})");
                     if (stream.Fragments != null) {
-                        Trace.WriteLine($"WMRTP Audio: dropping partial fragment buffer ({stream.Fragments.Count} frags) due to SN gap");
+                        Warn($"WMRTP Audio: dropping partial fragment buffer ({stream.Fragments.Count} frags) due to SN gap");
                         stream.Fragments = null;
                     }
                     stream.PendingPostLossFlag = true;
@@ -126,7 +171,7 @@ namespace SoftSled.Components.AudioVisual {
             if (r2Present) currentOffset += 4;
             if (r3Present) currentOffset += 4;
             if (currentOffset > rtpPayloadLength) {
-                Trace.WriteLine($"WMRTP Audio Error SN {rtpSequenceNumber}: BF1 + optional fields overrun ({currentOffset} > {rtpPayloadLength})");
+                Warn($"WMRTP Audio Error SN {rtpSequenceNumber}: BF1 + optional fields overrun ({currentOffset} > {rtpPayloadLength})");
                 return;
             }
             if (!b2pPresent) return;
@@ -142,7 +187,7 @@ namespace SoftSled.Components.AudioVisual {
             }
 
             if (rtpMarker && !sawAnyTerminator)
-                Trace.WriteLine($"WMRTP Audio: SN {rtpSequenceNumber} M=1 but no F=2/F=3 payload found");
+                Warn($"WMRTP Audio: SN {rtpSequenceNumber} M=1 but no F=2/F=3 payload found");
         }
 
         private bool ProcessOnePayload(byte[] buf, int bufLen, ref int currentOffset,
@@ -150,6 +195,7 @@ namespace SoftSled.Components.AudioVisual {
                                         long sendTime, bool hasCorr, ulong corrNtp, uint corrRtp,
                                         out bool emittedMau) {
             emittedMau = false;
+            long contentMs = -1;   // B57/NPT file-global content presentation time (ms); -1 if absent
 
             byte bitField2 = buf[currentOffset++];
             int  fragType   = (bitField2 & BF2_F_MASK) >> BF2_F_SHIFT;
@@ -165,7 +211,7 @@ namespace SoftSled.Components.AudioVisual {
             int payloadOffsetField = -1;
             if (opPresent) {
                 if (currentOffset + 2 > bufLen) {
-                    Trace.WriteLine($"WMRTP Audio Error SN {seqNum}: short Offset field");
+                    Warn($"WMRTP Audio Error SN {seqNum}: short Offset field");
                     return false;
                 }
                 payloadOffsetField = (buf[currentOffset] << 8) | buf[currentOffset + 1];
@@ -187,6 +233,7 @@ namespace SoftSled.Components.AudioVisual {
                 if (d3Present) { if (currentOffset + 4 <= bufLen) decodeTime = ReadU32(buf, currentOffset); currentOffset += 4; }
                 if (pPresent)  { if (currentOffset + 4 <= bufLen) presTime   = ReadU32(buf, currentOffset); currentOffset += 4; }
                 if (nPresent)  { if (currentOffset + 8 <= bufLen) { npt = ReadU64(buf, currentOffset); hasNpt = true; } currentOffset += 8; }
+                if (hasNpt) contentMs = (long)npt;   // NPT is plain content-ms; B57 (below) overrides
                 if (hasCorr && TimingSample != null
                     && (fragType == F_FIRST_FRAGMENT || fragType == F_COMPLETE_MAU)) {
                     try { TimingSample(NtpToSeconds(corrNtp), rtpTs); } catch { }
@@ -210,12 +257,15 @@ namespace SoftSled.Components.AudioVisual {
                 if (xPresent) {
                     while (currentOffset < bufLen) {
                         if (currentOffset + 2 > bufLen) {
-                            Trace.WriteLine($"WMRTP Audio Error SN {seqNum}: short Extension header");
+                            Warn($"WMRTP Audio Error SN {seqNum}: short Extension header");
                             return false;
                         }
                         byte extHeader = buf[currentOffset++];
                         bool lastExt   = (extHeader & 0x80) != 0;
+                        byte extType   = (byte)(extHeader & 0x7F);
                         byte extLength = buf[currentOffset++];
+                        if (extType == EXT_TYPE_CONTENT && extLength >= 8 && currentOffset + 8 <= bufLen)
+                            contentMs = (long)(ReadU64LE(buf, currentOffset) / 10000UL);   // B57 10 MHz → ms
                         currentOffset += extLength;
                         if (currentOffset > bufLen) return false;
                         if (lastExt) break;
@@ -229,7 +279,7 @@ namespace SoftSled.Components.AudioVisual {
             if (opPresent) {
                 payloadDataEnd = offsetFieldStart + 2 + payloadOffsetField;
                 if (payloadDataEnd < payloadDataStart || payloadDataEnd > bufLen) {
-                    Trace.WriteLine($"WMRTP Audio Error SN {seqNum}: Offset {payloadOffsetField} → end {payloadDataEnd} out of range");
+                    Warn($"WMRTP Audio Error SN {seqNum}: Offset {payloadOffsetField} → end {payloadDataEnd} out of range");
                     return false;
                 }
             } else {
@@ -239,7 +289,7 @@ namespace SoftSled.Components.AudioVisual {
             if (payloadDataLen < 0) return false;
 
             if (firstOrComplete && eBit) {
-                Trace.WriteLine($"WMRTP Audio: SN {seqNum} E=1 (encrypted) — dropping payload (DRM not supported)");
+                Warn($"WMRTP Audio: SN {seqNum} E=1 (encrypted) — dropping payload (DRM not supported)");
                 if (stream.Fragments != null) stream.Fragments = null;
                 stream.PendingPostLossFlag = true;
                 currentOffset = payloadDataEnd;
@@ -258,27 +308,28 @@ namespace SoftSled.Components.AudioVisual {
             switch (fragType) {
                 case F_COMPLETE_MAU:
                     if (stream.Fragments != null) {
-                        Trace.WriteLine($"WMRTP Audio Warning SN {seqNum}: F=3 received while assembling — discarding {stream.Fragments.Count} prior frags");
+                        Warn($"WMRTP Audio Warning SN {seqNum}: F=3 received while assembling — discarding {stream.Fragments.Count} prior frags");
                         stream.Fragments = null;
                     }
-                    EmitMau(data, rtpTs, sBit, d1Bit || stream.PendingPostLossFlag, eBit, stream.PendingPostLossFlag);
+                    EmitMau(data, rtpTs, sBit, d1Bit || stream.PendingPostLossFlag, eBit, stream.PendingPostLossFlag, contentMs);
                     stream.PendingPostLossFlag = false;
                     emittedMau = true;
                     break;
 
                 case F_FIRST_FRAGMENT:
                     if (stream.Fragments != null)
-                        Trace.WriteLine($"WMRTP Audio Warning SN {seqNum}: F=1 received while assembling — overwriting prior buffer");
+                        Warn($"WMRTP Audio Warning SN {seqNum}: F=1 received while assembling — overwriting prior buffer");
                     stream.Fragments = new List<byte[]> { data };
                     stream.FirstFragmentSync    = sBit;
                     stream.FirstFragmentDiscont = d1Bit;
                     stream.FirstFragmentEncrypt = eBit;
                     stream.FirstFragmentTs      = rtpTs;
+                    stream.FirstFragmentContentMs = contentMs;
                     break;
 
                 case F_MIDDLE_FRAGMENT:
                     if (stream.Fragments == null) {
-                        Trace.WriteLine($"WMRTP Audio Warning SN {seqNum}: F=0 with no buffer — dropping");
+                        Warn($"WMRTP Audio Warning SN {seqNum}: F=0 with no buffer — dropping");
                         stream.PendingPostLossFlag = true;
                     } else {
                         stream.Fragments.Add(data);
@@ -287,7 +338,7 @@ namespace SoftSled.Components.AudioVisual {
 
                 case F_LAST_FRAGMENT:
                     if (stream.Fragments == null) {
-                        Trace.WriteLine($"WMRTP Audio Warning SN {seqNum}: F=2 with no buffer — dropping");
+                        Warn($"WMRTP Audio Warning SN {seqNum}: F=2 with no buffer — dropping");
                         stream.PendingPostLossFlag = true;
                     } else {
                         stream.Fragments.Add(data);
@@ -298,11 +349,12 @@ namespace SoftSled.Components.AudioVisual {
                                     stream.FirstFragmentSync,
                                     stream.FirstFragmentDiscont || stream.PendingPostLossFlag,
                                     stream.FirstFragmentEncrypt,
-                                    stream.PendingPostLossFlag);
+                                    stream.PendingPostLossFlag,
+                                    stream.FirstFragmentContentMs);
                             stream.PendingPostLossFlag = false;
                             emittedMau = true;
                         } catch (Exception ex) {
-                            Trace.WriteLine($"WMRTP Audio Error SN {seqNum}: reassembly failed: {ex.Message}");
+                            Warn($"WMRTP Audio Error SN {seqNum}: reassembly failed: {ex.Message}");
                         } finally {
                             stream.Fragments = null;
                         }
@@ -333,12 +385,12 @@ namespace SoftSled.Components.AudioVisual {
             return result;
         }
 
-        private void EmitMau(byte[] mau, uint ts, bool syncPoint, bool discontinuity, bool encrypted, bool postLoss) {
+        private void EmitMau(byte[] mau, uint ts, bool syncPoint, bool discontinuity, bool encrypted, bool postLoss, long contentMs = -1) {
             if (mau == null || mau.Length == 0) return;
             // Audio block-alignment hint (16-bit stereo = 4 bytes/frame). Misalignment after a
             // post-loss reassembly would produce L/R channel swap or static.
             if (postLoss && mau.Length % 4 != 0)
-                Trace.WriteLine($"WMRTP Audio Warning: post-loss MAU length {mau.Length} not block-aligned (16-bit stereo)");
+                Warn($"WMRTP Audio Warning: post-loss MAU length {mau.Length} not block-aligned (16-bit stereo)");
             AudioDataReady?.Invoke(this, new EventData {
                 data          = mau,
                 timestamp     = ts,
@@ -346,6 +398,7 @@ namespace SoftSled.Components.AudioVisual {
                 Discontinuity = discontinuity,
                 Encrypted     = encrypted,
                 PostLoss      = postLoss,
+                ContentMs     = contentMs,
             });
         }
 
@@ -381,5 +434,13 @@ namespace SoftSled.Components.AudioVisual {
         /// <summary>This MAU was emitted directly after a packet-loss event. Consumer should
         /// probably skip it unless <see cref="SyncPoint"/> is also true (for video).</summary>
         public bool PostLoss { get; set; }
+
+        /// <summary>File-global CONTENT presentation time of this MAU, in ms, decoded from
+        /// the type-4 payload extension (the B57532D6 ASF payload-extension system, a 10 MHz
+        /// / 100 ns clock) — falling back to the NPT field. -1 if neither is present. Unlike
+        /// <see cref="timestamp"/> (a per-stream RTP epoch = ASF Send Time), this is the shared
+        /// presentation timeline, so (videoContentMs − audioContentMs) is the true, epoch-free
+        /// cross-stream A/V offset. See ExternalSyncMediaController / RTSPClient.</summary>
+        public long ContentMs { get; set; } = -1;
     }
 }

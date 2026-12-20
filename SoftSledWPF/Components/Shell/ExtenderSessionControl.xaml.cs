@@ -20,7 +20,6 @@ using SoftSledWPF.Components.Utility;
 namespace SoftSledWPF.Components.Shell {
     /// <summary>
     /// Reusable user control that hosts a live MCX Extender session
-    /// (FFME video pipeline + RDP framebuffer + MS-RRSP2 splash overlay).
     /// Extracted from the old FullScreenWindow so the shell can swap it
     /// in and out without recreating the WPF window itself.
     ///
@@ -62,23 +61,25 @@ namespace SoftSledWPF.Components.Shell {
         private VirtualChannelDevCapsHandler DevCapsHandler;
         private VirtualChannelMcxSessHandler McxSessHandler;
         private VirtualChannelSplashHandler SplashHandler;
+        private VirtualChannelSsldCmdHandler SsldCmdHandler;
 
         private SoftSled.Components.Splash.SplashController _splashController;
         private SoftSled.Components.AudioVisual.SurfaceRouter _surfaceRouter;
         private const bool SplashPayloadBigEndian = true;
 
         private SoftSled.Components.AudioVisual.WmcFastpathAudioPlayer _audioPlayer;
-        private SoftSled.Components.AudioVisual.WmcFastpathAudioDumper _audioDumper;
         private SoftSled.Components.AudioVisual.WmcFastpathRawDumper _rawDumper;
         private SoftSled.Components.AudioVisual.WmcFastpathOverlayRegionDecoder _overlayDecoder;
         private SoftSledNative.FastpathCallback _fastpathDispatcher;
         private SoftSled.Components.AudioVisual.WmcFastpathOverlayRegionDecoder.OverlayRegion _lastOverlay;
         // Sole playback controller: audio decoded via libav + rendered through
         // NAudio (the master clock); video decoded via libav and presented on a
-        // GPU surface (D3DImage), paced to the audio clock. _videoPresenter owns
-        // the D3D9Ex device + D3DImage; it's bound to VideoImage.Source.
+        // GPU surface (D3DImage) or a software WriteableBitmap, paced to the
+        // audio clock. _videoPresenter owns the presenter surface; its Image is
+        // bound to VideoImage.Source. The concrete type depends on the
+        // Enable3DAcceleration config (D3DImagePresenter vs WriteableBitmapPresenter).
         private SoftSled.Components.AudioVisual.ExternalSync.ExternalSyncMediaController _extSyncController;
-        private SoftSled.Components.AudioVisual.VideoFpsLab.D3DImagePresenter _videoPresenter;
+        private SoftSled.Components.AudioVisual.Utilities.IVideoPresenter _videoPresenter;
         // Render mode (GDI vs RUI), resolved once at session start. GDI mode
         // letterboxes the RDP framebuffer (rdpDisplay, Stretch=Uniform) inside
         // the window, so the video plane must be constrained to that same
@@ -112,6 +113,13 @@ namespace SoftSledWPF.Components.Shell {
         // ShowConnectingOverlay calls don't restart the rotation from 0.
         private bool _spinnerRunning;
 
+        // DEBUG toggle (SoftSledConfig.AlwaysShowRdp), snapshotted at Start().
+        // Suppresses the connecting curtain and pins rdpDisplay Visible for the
+        // whole session so a connection that never reaches shellOpen can still
+        // be watched. Read in Start() rather than StartInternal because the
+        // curtain goes up before StartInternal's config read happens.
+        private bool _alwaysShowRdp;
+
         // Mouse-forwarding state. _mouseEnabled mirrors SoftSledConfig.EnableMouseInput
         // and is re-read on Start so a toggle in the config UI takes effect on
         // next session. _pressedMouseFlags tracks which buttons we believe the
@@ -123,6 +131,20 @@ namespace SoftSledWPF.Components.Shell {
         private ushort _pressedMouseFlags;
         private ushort _pressedXFlags;
         private int _lastSentRX = -1, _lastSentRY = -1;
+
+        // Master toggle for the cursor auto-hide behaviour. Flip to false to
+        // restore the previous policy (cursor stays hidden whenever forwarding
+        // is on, never revealed by movement). Handy if the mouse-move-triggered
+        // WMC on-screen display misbehaves.
+        private const bool CursorAutoHideEnabled = true;
+
+        // Cursor auto-hide (couch UX): with forwarding on, the pointer is
+        // hidden by default, appears on movement, and fades away again after
+        // this much mouse-idle time. _cursorShown tracks the current state so
+        // we don't reset the Cursor property on every (frequent) MouseMove.
+        private static readonly TimeSpan CursorIdleHide = TimeSpan.FromSeconds(5);
+        private System.Windows.Threading.DispatcherTimer _cursorHideTimer;
+        private bool _cursorShown;
 
         /// <summary>
         /// Raised when the live session ends — either because FreeRDP
@@ -166,6 +188,33 @@ namespace SoftSledWPF.Components.Shell {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
+        // ------- Media Playback Mode -----------------------------------
+        // When enabled AND IsMediaFocused() (full-screen video, no UI over the
+        // screen centre), these nav keys are remapped to transport controls and
+        // the raw key is swallowed. Values are PS/2 Set-1 scancode chords
+        // (0x100 bit = extended E0), replayed via SendScanCodeChordToWmc.
+        private bool _mediaModeEnabled;
+        private static readonly System.Collections.Generic.Dictionary<Key, int[]> MediaModeKeyChords =
+            new System.Collections.Generic.Dictionary<Key, int[]> {
+                { Key.Left,  new[] { 0x1D, 0x30 } },   // Ctrl+B  = Skip Back / Replay
+                { Key.Right, new[] { 0x1D, 0x21 } },   // Ctrl+F  = Skip Forward
+                { Key.Enter, new[] { 0x122 } },        // E0 0x22 = Media Play/Pause (toggle)
+            };
+
+        /// <summary>Set from config: enables the Media Playback Mode remap.</summary>
+        public bool MediaPlaybackModeEnabled { get => _mediaModeEnabled; set => _mediaModeEnabled = value; }
+
+        /// <summary>True when the extender is showing FULL-SCREEN video with NO
+        /// WMC UI over the dead-centre pixel (alpha==0) — i.e. actually watching,
+        /// not in a menu/OSD. Arms the Media Playback Mode remap.</summary>
+        private bool IsMediaFocused() {
+            try {
+                if (_surfaceRouter == null || !_surfaceRouter.IsVideoFullScreen) return false;
+                if (freeRdpClient == null || !freeRdpClient.TryGetCenterPixelAlpha(out byte a)) return false;
+                return a == 0;   // fully transparent centre = video showing through, no UI over it
+            } catch { return false; }
+        }
+
         /// <summary>
         /// Forward a WPF key event to the live RDP transport. Returns true
         /// if the key was consumed (so the shell can mark it handled).
@@ -175,6 +224,19 @@ namespace SoftSledWPF.Components.Shell {
 
             Key k = (e.Key == Key.System) ? e.SystemKey : e.Key;
             if (k == Key.None) return false;
+
+            // Media Playback Mode: while actually watching (full-screen, no UI over
+            // the centre), remap nav buttons to transport controls and swallow the
+            // raw key so WMC never sees it. The IsMediaFocused() pixel read only
+            // runs for the few mapped keys. The moment any UI covers the centre,
+            // this falls through and keys forward normally (so menus/OSD navigate).
+            if (_mediaModeEnabled && MediaModeKeyChords.TryGetValue(k, out int[] mchord) && IsMediaFocused()) {
+                if (!release && !e.IsRepeat) {
+                    SendScanCodeChordToWmc(mchord);
+                    m_logger?.LogInfo($"[media-mode] {k} → transport chord");
+                }
+                return true;   // consume press AND release
+            }
 
             int vk = KeyInterop.VirtualKeyFromKey(k);
             if (vk == 0) return false;
@@ -186,6 +248,38 @@ namespace SoftSledWPF.Components.Shell {
             bool extended = ((sc >> 8) & 0xFF) == 0xE0;
 
             freeRdpClient.SendKey(scancode, extended, release);
+            return true;
+        }
+
+        /// <summary>
+        /// Forward an MCE-remote RemoteCommand to WMC over RDP. Looks up the
+        /// scan codes WMC bound to this command in its RegisterRemoteCommandBindings
+        /// table (McxSess) and replays them as a key chord: press modifiers+key in
+        /// order, then release in reverse. The table's codes are PS/2 Set-1 with a
+        /// 0x100 = extended (E0) bit — exactly what <see cref="FreeRdpClient.SendKey"/>
+        /// wants. Returns false if not in a session or the command has no binding.
+        /// </summary>
+        public bool SendRemoteCommandToWmc(int cmdId) {
+            if (McxSessHandler == null ||
+                !McxSessHandler.TryGetRemoteCommandScanCodes(cmdId, out int[] codes)) {
+                m_logger?.LogDebug($"[mcx-remote] RemoteCmd[{cmdId}] — no WMC binding (table not received yet?)");
+                return false;
+            }
+            bool ok = SendScanCodeChordToWmc(codes);
+            if (ok) m_logger?.LogInfo($"[mcx-remote] RemoteCmd[{cmdId}] → forwarded {codes.Length} scancode(s) to WMC");
+            return ok;
+        }
+
+        /// <summary>Replay a PS/2 Set-1 scan-code chord over RDP: press
+        /// modifiers+key in order, release in reverse. The 0x100 bit on a code =
+        /// extended (E0). Used for both McxSess-bound commands and the few buttons
+        /// WMC doesn't bind (sent as built-in shortcuts, e.g. skip = Ctrl+F).</summary>
+        public bool SendScanCodeChordToWmc(int[] codes) {
+            if (!_sessionActive || freeRdpClient == null || codes == null || codes.Length == 0) return false;
+            for (int i = 0; i < codes.Length; i++)
+                freeRdpClient.SendKey((byte)(codes[i] & 0xFF), (codes[i] & 0x100) != 0, release: false);
+            for (int i = codes.Length - 1; i >= 0; i--)
+                freeRdpClient.SendKey((byte)(codes[i] & 0xFF), (codes[i] & 0x100) != 0, release: true);
             return true;
         }
 
@@ -209,6 +303,10 @@ namespace SoftSledWPF.Components.Shell {
             MouseInputLayer.MouseWheel += RdpDisplay_MouseWheel;
             MouseInputLayer.MouseLeave += RdpDisplay_MouseLeave;
             MouseInputLayer.Focusable   = true;
+            if (CursorAutoHideEnabled && _cursorHideTimer == null) {
+                _cursorHideTimer = new System.Windows.Threading.DispatcherTimer { Interval = CursorIdleHide };
+                _cursorHideTimer.Tick += CursorHideTimer_Tick;
+            }
             ApplyMouseCursorPolicy();
         }
 
@@ -218,16 +316,53 @@ namespace SoftSledWPF.Components.Shell {
             try { MouseInputLayer.MouseUp    -= RdpDisplay_MouseUp;    } catch { }
             try { MouseInputLayer.MouseWheel -= RdpDisplay_MouseWheel; } catch { }
             try { MouseInputLayer.MouseLeave -= RdpDisplay_MouseLeave; } catch { }
+            try { _cursorHideTimer?.Stop(); } catch { }
+            _cursorShown = false;
             MouseInputLayer.Cursor = null;
         }
 
-        // Hide the local cursor when forwarding is on, so the server-painted
-        // remote cursor is the only one the user sees. When mouse forwarding
-        // is disabled, restore the default arrow so it is obvious nothing is
-        // being forwarded. Applied to the input layer so it covers the entire
-        // session region (including the splash overlay area).
+        // Cursor policy, applied to the input layer so it covers the whole
+        // session region (RDP + splash overlay):
+        //   * Forwarding ON  → auto-hide. Start hidden; movement reveals the
+        //     arrow and re-arms a 5 s idle timer that hides it again. This is
+        //     the couch-friendly "pointer appears when you move, fades when you
+        //     stop" behaviour.
+        //   * Forwarding OFF → a persistent arrow, so it's obvious nothing is
+        //     being forwarded.
         private void ApplyMouseCursorPolicy() {
-            MouseInputLayer.Cursor = _mouseEnabled ? Cursors.None : Cursors.Arrow;
+            _cursorHideTimer?.Stop();
+            if (_mouseEnabled) {
+                MouseInputLayer.Cursor = Cursors.None;
+                _cursorShown = false;
+            } else {
+                MouseInputLayer.Cursor = Cursors.Arrow;
+                _cursorShown = true;
+            }
+        }
+
+        // Reveal the cursor (if hidden) and (re)start the idle-hide countdown.
+        // Called on every mouse move/click/wheel while a session is active and
+        // forwarding is on. Cheap on the hot MouseMove path — only touches the
+        // Cursor property when the visible state actually changes.
+        private void ShowCursorAndArmHide() {
+            if (!CursorAutoHideEnabled) return;
+            if (!_sessionActive || !_mouseEnabled) return;
+            if (!_cursorShown) {
+                MouseInputLayer.Cursor = Cursors.Arrow;
+                _cursorShown = true;
+            }
+            if (_cursorHideTimer != null) {
+                _cursorHideTimer.Stop();
+                _cursorHideTimer.Start();
+            }
+        }
+
+        private void CursorHideTimer_Tick(object sender, EventArgs e) {
+            _cursorHideTimer.Stop();
+            if (_mouseEnabled && _cursorShown) {
+                MouseInputLayer.Cursor = Cursors.None;
+                _cursorShown = false;
+            }
         }
 
         // Map a WPF point on rdpDisplay back to RDP framebuffer pixels.
@@ -277,12 +412,14 @@ namespace SoftSledWPF.Components.Shell {
 
         private void RdpDisplay_MouseMove(object sender, MouseEventArgs e) {
             if (!MouseGatesOpen()) return;
+            ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
             SendMouseMove(x, y);
         }
 
         private void RdpDisplay_MouseDown(object sender, MouseButtonEventArgs e) {
             if (!MouseGatesOpen()) return;
+            ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
             // Ensure focus is on the session so subsequent keyboard input is gated
             // correctly through ForwardKey (shell-level capture also requires it).
@@ -344,6 +481,7 @@ namespace SoftSledWPF.Components.Shell {
 
         private void RdpDisplay_MouseWheel(object sender, MouseWheelEventArgs e) {
             if (!MouseGatesOpen()) return;
+            ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
 
             // WPF Delta is signed, ±120 per notch. RDP packs a 9-bit signed
@@ -385,10 +523,22 @@ namespace SoftSledWPF.Components.Shell {
             if (_started) return;
             _started = true;
 
-            // Visible feedback while FreeRDP works through the connect /
-            // security / channel-bind handshake. Hidden the instant we
-            // observe State.Active in FreeRdpClient_StateChanged.
-            ShowConnectingOverlay("Waiting to connect to Windows Media Center");
+            // Snapshot the always-show-RDP debug toggle BEFORE the curtain
+            // would go up — StartInternal's config read happens a dispatcher
+            // tick too late to suppress it.
+            try { _alwaysShowRdp = SoftSledConfigManager.ReadConfig().AlwaysShowRdp; }
+            catch { _alwaysShowRdp = false; }
+
+            if (_alwaysShowRdp) {
+                // Show the framebuffer from the outset — the whole point is to
+                // watch a connection that may never reach shellOpen.
+                if (rdpDisplay != null) rdpDisplay.Visibility = Visibility.Visible;
+            } else {
+                // Visible feedback while FreeRDP works through the connect /
+                // security / channel-bind handshake. Hidden the instant we
+                // observe State.Active in FreeRdpClient_StateChanged.
+                ShowConnectingOverlay("Waiting to connect to Windows Media Center");
+            }
 
             // Defer the heavy initialisation (FFME, FreeRDP shim, channel
             // handlers, config read, UPnP device) by one dispatcher cycle at
@@ -414,6 +564,7 @@ namespace SoftSledWPF.Components.Shell {
 
             // Load the SoftSled Config
             var cfg = SoftSledConfigManager.ReadConfig();
+            _mediaModeEnabled = cfg.MediaPlaybackModeEnabled;   // Media Playback Mode remap
             // Apply the env-var-driven diagnostic toggles to the process
             // environment so existing call sites (RtspWireDumper,
             // SplashRawDumper, WmcFastpathAudioPlayer, etc.) that read
@@ -438,18 +589,18 @@ namespace SoftSledWPF.Components.Shell {
             freeRdpClient.DataReceived += FreeRdpClient_DataReceived;
             freeRdpClient.StateChanged += FreeRdpClient_StateChanged;
             freeRdpClient.FrameReady += FreeRdpClient_FrameReady;
-            foreach (var ch in new[] { "McxSess", "devcaps", "avctrl", "splash" })
+            // FPS meter: only subscribe when the toggle is on — with no
+            // subscriber the client skips all per-frame stat work. The event
+            // fires on the FreeRDP worker thread; we only log, which is safe
+            // from any thread here.
+            if (cfg.LogRdpFps)
+                freeRdpClient.FrameStats += FreeRdpClient_FrameStats;
+            foreach (var ch in new[] { "McxSess", "devcaps", "avctrl", "splash", SoftSledCmdChannel })
                 freeRdpClient.RegisterChannel(ch);
 
 
             // Create Fastpath Audio Player for UI Sounds
             _audioPlayer = new SoftSled.Components.AudioVisual.WmcFastpathAudioPlayer(cfg.LogRdpFastpath ? m_logger : null);
-            // Enable Fastpath Audio Dumping
-            string audioDumpDir = Environment.GetEnvironmentVariable("SOFTSLED_AUDIO_DUMP");
-            if (!string.IsNullOrWhiteSpace(audioDumpDir)) {
-                _audioDumper = new SoftSled.Components.AudioVisual.WmcFastpathAudioDumper(
-                    m_logger, audioDumpDir);
-            }
             // Enable Fastpath Raw Dumping
             string rawDumpDir = Environment.GetEnvironmentVariable("SOFTSLED_FASTPATH_RAW_DUMP");
             if (!string.IsNullOrWhiteSpace(rawDumpDir)) {
@@ -463,7 +614,6 @@ namespace SoftSledWPF.Components.Shell {
             _fastpathDispatcher = (user, code, data, length) => {
                 _rawDumper?.OnFastpath(user, code, data, length);
                 _audioPlayer?.OnFastpath(user, code, data, length);
-                _audioDumper?.OnFastpath(user, code, data, length);
                 _overlayDecoder?.OnFastpath(user, code, data, length);
             };
             freeRdpClient.SetFastpathCallback(_fastpathDispatcher);
@@ -480,6 +630,11 @@ namespace SoftSledWPF.Components.Shell {
             AvCtrlHandler.VirtualChannelSend += On_VirtualChannelSend;
             SplashHandler = new VirtualChannelSplashHandler(m_logger);
             SplashHandler.VirtualChannelSend += On_VirtualChannelSend;
+            SsldCmdHandler = new VirtualChannelSsldCmdHandler(
+                cfg.LogSsldCmdChannel ? m_logger : null, m_logger,
+                a => Dispatcher.BeginInvoke(a));
+            SsldCmdHandler.VirtualChannelSend += On_VirtualChannelSend;
+            RegisterSsldSettings(SsldCmdHandler);
 
             // Playback controller: audio is decoded via libav and rendered
             // through NAudio (the master clock); video is decoded via libav and
@@ -487,23 +642,53 @@ namespace SoftSledWPF.Components.Shell {
             // The GPU presenter needs a window handle, so it's created in
             // OnLoaded and attached then (see AttachVideoPresenterWhenReady).
             _extSyncController = new SoftSled.Components.AudioVisual.ExternalSync
-                .ExternalSyncMediaController(_avLogger, cfg.AudioSyncOffsetMs, cfg.VideoJitterBufferMs);
+                .ExternalSyncMediaController(_avLogger, cfg.AudioSyncOffsetMs, cfg.VideoJitterBufferMs,
+                                             cfg.UseContentReleaseMode);
             AvCtrlHandler.MediaController = _extSyncController;
 
-            // Create the GPU video presenter (D3D9Ex device + D3DImage) and
-            // bind it to the VideoImage plane. Needs a window handle, which is
-            // available now (Start runs after the page is shown).
+            // Create the video presenter and bind it to the VideoImage plane.
+            // With 3D acceleration enabled (default) this is the GPU
+            // D3DImagePresenter (D3D9Ex device + D3DImage), which needs a window
+            // handle — available now (Start runs after the page is shown). With
+            // it disabled, or if the D3D device can't be created, we fall back to
+            // the software WriteableBitmapPresenter so video still renders.
             try {
                 var win = System.Windows.Window.GetWindow(this);
                 IntPtr hwnd = win != null
                     ? new System.Windows.Interop.WindowInteropHelper(win).Handle
                     : IntPtr.Zero;
-                _videoPresenter = new SoftSled.Components.AudioVisual.VideoFpsLab
-                    .D3DImagePresenter(Dispatcher, hwnd, _avLogger);
+
+                SoftSled.Components.AudioVisual.Utilities.IVideoPresenter presenter = null;
+                if (cfg.Enable3DAcceleration) {
+                    try {
+                        presenter = new SoftSled.Components.AudioVisual.Utilities
+                            .D3DImagePresenter(Dispatcher, hwnd, _avLogger);
+                    } catch (Exception ex) {
+                        _avLogger?.LogError($"[video] 3D acceleration unavailable ({ex.Message}); " +
+                                            "falling back to software presenter");
+                        presenter = null;
+                    }
+                } else {
+                    _avLogger?.LogInfo("[video] 3D acceleration disabled in config — using software presenter");
+                }
+                if (presenter == null) {
+                    presenter = new SoftSled.Components.AudioVisual.Utilities
+                        .WriteableBitmapPresenter(Dispatcher, _avLogger);
+                }
+
+                _videoPresenter = presenter;
                 VideoImage.Source = _videoPresenter.Image;
+                // The software presenter re-allocates its WriteableBitmap on a
+                // resolution change (a WriteableBitmap can't resize in place), so
+                // re-bind the plane's Source whenever the surface is replaced.
+                // The GPU presenter's D3DImage is stable and never raises this.
+                _videoPresenter.ImageChanged += () => {
+                    if (Dispatcher.CheckAccess()) VideoImage.Source = _videoPresenter?.Image;
+                    else Dispatcher.BeginInvoke(new Action(() => VideoImage.Source = _videoPresenter?.Image));
+                };
                 _extSyncController.AttachVideoPresenter(_videoPresenter);
             } catch (Exception ex) {
-                _avLogger?.LogError($"[video] D3DImage presenter init failed: {ex.Message}");
+                _avLogger?.LogError($"[video] presenter init failed: {ex.Message}");
             }
 
             _avLogger?.LogInfo($"[controller] playback controller active " +
@@ -540,6 +725,11 @@ namespace SoftSledWPF.Components.Shell {
                 }
             });
             SplashHandler.AttachController(_splashController);
+            // Tell WMC the decoded video's size/aspect as soon as the decoder
+            // knows it. WMC will not place the video in its scene graph (and so
+            // never tells us the fullscreen / PiP rectangle) until it gets this.
+            _extSyncController.VideoInputChanged += (w, h, arW, arH, fpsN, fpsD) =>
+                _splashController?.NotifyVideoInputChanged(w, h, arW, arH, fpsN, fpsD);
 
             // Surface routing for DMCT OpenMedia. In GDI mode this is a
             // single-surface fallback; in RUI mode it ties the video
@@ -624,6 +814,15 @@ namespace SoftSledWPF.Components.Shell {
             // here will keep the page alive past navigation.
             HideConnectingOverlay();
 
+            // Stop media playback + the RTSP session FIRST — before the RDP
+            // teardown below, whose native FreeRDP dispose can block (worker-
+            // thread join + a fixed sleep). The media streams over a SEPARATE
+            // RTSP connection that WMC normally tears down via avctrl
+            // CloseMedia; that never arrives on a local exit (ESC / window
+            // close), so without stopping it here the NAudio renderer (on its
+            // own thread) keeps playing audio after the window is already gone.
+            try { AvCtrlHandler?.ShutdownMedia(); } catch { }
+
             DisconnectRdp();
             try { freeRdpClient?.Dispose(); } catch { }
             freeRdpClient = null;
@@ -644,7 +843,6 @@ namespace SoftSledWPF.Components.Shell {
             try { m_device?.Stop(); } catch { }
             m_device = null;
             _audioPlayer = null;
-            _audioDumper = null;
             _rawDumper = null;
             _overlayDecoder = null;
             _fastpathDispatcher = null;
@@ -701,6 +899,10 @@ namespace SoftSledWPF.Components.Shell {
         /// </summary>
         private void ShowConnectingOverlay(string message) {
             if (ConnectingOverlay == null) return;
+            // Debug toggle: never draw the curtain over the framebuffer.
+            // Belt-and-braces — Start() already skips the initial call, but
+            // this catches any later re-show path.
+            if (_alwaysShowRdp) return;
             ConnectingStatusText.Text = message;
             ConnectingOverlay.Visibility = Visibility.Visible;
             StartSpinner();
@@ -759,8 +961,7 @@ namespace SoftSledWPF.Components.Shell {
             // ffmpeg.RootPath, which must be set process-wide before the first
             // ffmpeg call. Safe to set repeatedly.
             try {
-                string ffmpegDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
-                                   + "\\Tools\\ffmpeg\\x64";
+                string ffmpegDir = SoftSled.Components.AudioVisual.Utilities.FfmpegRuntime.NativeDir();
                 FFmpeg.AutoGen.ffmpeg.RootPath = ffmpegDir;
                 _avLogger?.LogInfo($"[ffmpeg] RootPath set to {ffmpegDir} " +
                                    $"(exists={System.IO.Directory.Exists(ffmpegDir)})");
@@ -942,6 +1143,14 @@ namespace SoftSledWPF.Components.Shell {
             VideoImage.Stretch = _currentZoomStretch;
         }
 
+        // FPS meter sink. Fires on the FreeRDP worker thread ~once/second while
+        // the RDP-FPS toggle is on. "WMC" is the rate WMC pushed frames at (before
+        // our coalescer); "rendered" is what we blitted after coalescing. A wide
+        // gap means the UI thread is the bottleneck and frames are being merged.
+        private void FreeRdpClient_FrameStats(object sender, FrameStatsEventArgs e) {
+            m_logger?.LogInfo($"[rdp-fps] WMC {e.IncomingFps:F0} fps → rendered {e.RenderedFps:F0} fps");
+        }
+
         private void FreeRdpClient_FrameReady(object sender, EventArgs e) {
             bool firstFrame = rdpDisplay.Source == null;
             rdpDisplay.Source = freeRdpClient.Bitmap;
@@ -956,13 +1165,6 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         void InitialiseLogger() {
-            // Build the underlying loggers. The textbox is the in-session
-            // overlay (Ctrl+L to show); the file sink is the post-mortem
-            // capture that survives a crash. Composing them through
-            // CompositeLogger keeps every existing m_logger.Log* call
-            // site unchanged while broadcasting to both sinks transparently.
-            var textboxLogger = new TextBoxLogger(loggerTextBox, Window.GetWindow(this));
-
             // PREFER the app-lifetime file logger created in App.OnStartup.
             // It captures global exception handlers and any pre-session
             // diagnostics. The session and the app share the same file so
@@ -979,7 +1181,7 @@ namespace SoftSledWPF.Components.Shell {
                 try {
                     var cfg = SoftSledConfigManager.ReadConfig();
                     if (cfg.LogToFile) {
-                        string logFilePath = ResolveLogFilePath(cfg.LogFileDirectory);
+                        string logFilePath = ResolveLogFilePath(cfg.DiagnosticsDirectory);
                         _fileLogger = new FileLogger(logFilePath);
                         fileSink = _fileLogger;
                     }
@@ -989,14 +1191,14 @@ namespace SoftSledWPF.Components.Shell {
                 }
             }
 
-            m_logger = fileSink != null
-                ? (Logger)new CompositeLogger(textboxLogger, fileSink)
-                : textboxLogger;
+            // With no file sink (LogToFile off) a childless CompositeLogger
+            // stands in as a no-op sink, so every m_logger.Log* call site
+            // stays null-safe without needing a guard.
+            m_logger = fileSink ?? (Logger)new CompositeLogger();
             m_logger.IsLoggingDebug = true;
 
-            // Session-start marker — useful both in the textbox and in
-            // the file timeline (e.g. when the app log contains multiple
-            // sessions from a long-running process).
+            // Session-start marker — orients the file timeline when the app
+            // log contains multiple sessions from a long-running process.
             if (fileSinkIsAppOwned) {
                 m_logger.LogInfo("[session] start — file sink: app log (shared across sessions)");
             } else if (_fileLogger != null) {
@@ -1004,67 +1206,39 @@ namespace SoftSledWPF.Components.Shell {
             } else {
                 m_logger.LogInfo("[session] start — file sink: none (LogToFile is off)");
             }
-
-            // Apply the persistent EnableLogger toggle from config. The
-            // textbox starts Collapsed in XAML so the default ("not shown")
-            // requires no change; if config asks for it on, show it now.
-            try {
-                if (SoftSledConfigManager.ReadConfig().EnableLogger) {
-                    SetLoggerVisible(true);
-                }
-            } catch { /* config read failure → leave hidden */ }
         }
 
         /// <summary>
         /// Build the absolute path to the session log file. The directory
-        /// is taken from <paramref name="configuredDir"/> when non-empty,
-        /// otherwise defaults to <c>%LocalAppData%/SoftSled/Logs</c>. The
-        /// filename is per-session and timestamped so concurrent runs
-        /// don't clobber each other and so the user can correlate a
-        /// crash by its timestamp.
+        /// is the configured diagnostics root's <c>Logs</c> subfolder (see
+        /// DiagnosticsPaths). The filename is per-session and timestamped so
+        /// concurrent runs don't clobber each other and so the user can
+        /// correlate a crash by its timestamp.
         /// </summary>
-        private static string ResolveLogFilePath(string configuredDir) {
-            string dir = configuredDir;
-            if (string.IsNullOrWhiteSpace(dir)) {
-                string localAppData = Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData);
-                dir = System.IO.Path.Combine(localAppData, "SoftSled", "Logs");
-            }
-            string fileName = $"softsled-{DateTime.Now:yyyyMMdd-HHmmss}-pid{System.Diagnostics.Process.GetCurrentProcess().Id}.log";
-            return System.IO.Path.Combine(dir, fileName);
-        }
+        private static string ResolveLogFilePath(string configuredRoot)
+            => SoftSled.Components.Configuration.DiagnosticsPaths.NewLogFilePath(configuredRoot);
 
         /// <summary>
         /// Returns the directory the file logger is writing to (or would
         /// write to per current config), without actually opening a file.
-        /// Used by the "Open log folder" button on the Debugging page.
+        /// Used by the "Open diagnostics folder" button on the Debugging page.
         /// </summary>
         internal static string GetLogDirectoryForConfig() {
             try {
-                var cfg = SoftSledConfigManager.ReadConfig();
-                return System.IO.Path.GetDirectoryName(ResolveLogFilePath(cfg.LogFileDirectory));
+                return SoftSled.Components.Configuration.DiagnosticsPaths.LogsDir();
             } catch {
                 return null;
             }
         }
 
         /// <summary>
-        /// Root directory for diagnostic dumps — splash raw bytes,
-        /// fastpath payloads, audio PCM. Surfaced by the Debugging
-        /// page's "Open dumps folder" button. Honours
-        /// <see cref="SoftSledConfig.DumpsDirectory"/>; falls back to
-        /// the platform default when empty.
+        /// Root directory for diagnostic dumps — splash raw bytes, fastpath
+        /// payloads, RTSP/RTP wire. Falls back to the platform default when
+        /// the configured root is empty.
         /// </summary>
         internal static string GetDumpsRootDirectory() {
             try {
-                string dir = null;
-                try { dir = SoftSledConfigManager.ReadConfig()?.DumpsDirectory; } catch { }
-                if (string.IsNullOrWhiteSpace(dir)) {
-                    dir = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "SoftSled", "Dumps");
-                }
-                return dir;
+                return SoftSled.Components.Configuration.DiagnosticsPaths.DumpsRoot();
             } catch {
                 return null;
             }
@@ -1074,7 +1248,7 @@ namespace SoftSledWPF.Components.Shell {
         /// Translate the diagnostic-toggle config fields into process-
         /// scope environment variables that the existing SOFTSLED_*
         /// consumers (RtspWireDumper, SplashRawDumper,
-        /// WmcFastpathAudioPlayer, RTSPClient audio routing) already
+        /// WmcFastpathRawDumper, RTSPClient audio routing) already
         /// read. The config values always WIN over any shell-set env
         /// vars — a ticked checkbox is the most explicit signal of
         /// intent we can get. An unticked box clears the corresponding
@@ -1087,89 +1261,168 @@ namespace SoftSledWPF.Components.Shell {
                                  ? System.IO.Path.Combine(dumpsRoot, "splash")   : null;
             string fastpathDir = cfg.EnableFastpathRawDump && dumpsRoot != null
                                  ? System.IO.Path.Combine(dumpsRoot, "fastpath") : null;
-            string audioDir    = cfg.EnableAudioDump       && dumpsRoot != null
-                                 ? System.IO.Path.Combine(dumpsRoot, "audio")    : null;
-            // RDPGFX dump shares the SAME enable flag as fastpath — both
-            // are RDP-layer diagnostics for the PiP-positioning hunt and
-            // there's no use case for one without the other right now.
-            // The native rdpgfx_main.c dumper (in our patched
-            // freerdp-client3.dll) creates rdpgfx-raw.log inside this
-            // directory; it needs the dir to exist before the env var
-            // is read at session start. Ensure_directory below.
-            string rdpgfxDir   = cfg.EnableFastpathRawDump && dumpsRoot != null
-                                 ? System.IO.Path.Combine(dumpsRoot, "rdpgfx")   : null;
-            if (rdpgfxDir != null) {
-                try { System.IO.Directory.CreateDirectory(rdpgfxDir); } catch { }
+            // RTSP/RTP wire dump lives alongside the other dumps under the
+            // configured dumps root — NOT %TEMP%. RtspWireDumper writes
+            // softsled-rtsp-wire.log + softsled-rtp-wire.log into this dir.
+            // We pass the directory (like the other dumps) rather than a bare
+            // "1" flag so the dumper knows where to write; it still falls back
+            // to %TEMP% for a legacy shell-set "SOFTSLED_RTSP_WIRE_DUMP=1".
+            string rtspDir     = cfg.EnableRtspWireDump    && dumpsRoot != null
+                                 ? System.IO.Path.Combine(dumpsRoot, "rtsp")     : null;
+            if (rtspDir != null) {
+                try { System.IO.Directory.CreateDirectory(rtspDir); } catch { }
             }
 
             try { Environment.SetEnvironmentVariable("SOFTSLED_SPLASH_RAW_DUMP",   splashDir); }   catch { }
             try { Environment.SetEnvironmentVariable("SOFTSLED_FASTPATH_RAW_DUMP", fastpathDir); } catch { }
-            try { Environment.SetEnvironmentVariable("SOFTSLED_RDPGFX_RAW_DUMP",   rdpgfxDir); }   catch { }
-            try { Environment.SetEnvironmentVariable("SOFTSLED_AUDIO_DUMP",        audioDir); }    catch { }
+            // RDPGFX raw dump removed. Explicitly clear the env var so the
+            // native rdpgfx dumper in the patched freerdp-client3.dll never
+            // writes rdpgfx-raw.log — it only dumps when this var is set, so
+            // nulling it here keeps it off regardless of any stale value.
+            try { Environment.SetEnvironmentVariable("SOFTSLED_RDPGFX_RAW_DUMP",   null); }        catch { }
+            // Prefer the configured dumps dir; fall back to "1" (→ %TEMP% in the
+            // dumper) only if the dumps root couldn't be resolved while enabled,
+            // so toggling it on never silently produces nothing.
             try { Environment.SetEnvironmentVariable("SOFTSLED_RTSP_WIRE_DUMP",
-                cfg.EnableRtspWireDump   ? "1" : null); } catch { }
+                rtspDir ?? (cfg.EnableRtspWireDump ? "1" : null)); } catch { }
             try { Environment.SetEnvironmentVariable("SOFTSLED_AUDIO_TRACE",
                 cfg.EnableAudioTrace     ? "1" : null); } catch { }
-            try { Environment.SetEnvironmentVariable("SOFTSLED_AUDIO_VIA_NAUDIO",
-                cfg.EnableAudioViaNAudio ? "1" : null); } catch { }
-        }
-
-        /// <summary>
-        /// Show or hide the on-screen logger textbox. Called by:
-        ///   * <see cref="InitialiseLogger"/> at session start (reads config)
-        ///   * <see cref="ToggleLogger"/> when the user presses Ctrl+L
-        ///   * the Debugging config-page checkbox handler in the shell
-        ///
-        /// Idempotent and safe to call from any thread (marshals to UI).
-        /// </summary>
-        public void SetLoggerVisible(bool visible) {
-            if (!Dispatcher.CheckAccess()) {
-                Dispatcher.BeginInvoke(new Action(() => SetLoggerVisible(visible)));
-                return;
-            }
-            if (loggerTextBox != null) {
-                loggerTextBox.Visibility = visible
-                    ? Visibility.Visible
-                    : Visibility.Collapsed;
-            }
-        }
-
-        /// <summary>
-        /// Flip the logger textbox visibility. Used by the Ctrl+L shortcut
-        /// in <see cref="ShellWindow"/> — provides a transient on/off toggle
-        /// without touching the persistent <c>EnableLogger</c> config
-        /// (so a quick "let me peek at the log" doesn't permanently change
-        /// the user's preference).
-        /// </summary>
-        public void ToggleLogger() {
-            if (!Dispatcher.CheckAccess()) {
-                Dispatcher.BeginInvoke(new Action(ToggleLogger));
-                return;
-            }
-            if (loggerTextBox == null) return;
-            bool visible = loggerTextBox.Visibility == Visibility.Visible;
-            SetLoggerVisible(!visible);
         }
 
         /// <summary>Live A/V sync nudge (from a session hotkey). Positive delta
         /// advances video to reduce video-lags-audio; negative delays it. Applies
-        /// to the running pacer immediately and persists the new trim to config so
-        /// it carries to the next session. No-op if no controller is active.</summary>
+        /// to the running pacer immediately. PER-MEDIA only: the trim resets to
+        /// the config baseline on each new media and is deliberately NOT written
+        /// back to config — the residual proved per-file, so persisting a nudge
+        /// contaminated the next media's (and next session's) sync. Set the
+        /// persistent baseline (display/AVR latency) on the settings page.</summary>
         public void NudgeAvSync(int deltaMs) {
             var ctrl = _extSyncController;
             if (ctrl == null) return;
             int trim = ctrl.NudgeAudioSyncTrim(deltaMs);
-            // Persist so the dialled-in value survives reconnect.
-            try {
-                var cfg = SoftSledConfigManager.ReadConfig();
-                if (cfg != null) { cfg.AudioSyncOffsetMs = trim; SoftSledConfigManager.WriteConfig(cfg); }
-            } catch (Exception ex) {
-                m_logger?.LogError($"[av-sync] persist trim failed: {ex.Message}");
-            }
             // Surface the value on the logger overlay so it can be tuned by eye.
             m_logger?.LogInfo($"[av-sync] trim = {(trim >= 0 ? "+" : "")}{trim} ms " +
                               $"(video {(trim >= 0 ? "earlier" : "later")})");
         }
+
+        // ---- SSLDCMD: SoftSled private command channel ------------------------
+        // Custom static virtual channel so code running inside the extender's
+        // session on the host (e.g. a WMC Extras add-in) can query/drive this
+        // client via WTSVirtualChannelOpen(..., "SSLDCMD"). Protocol:
+        // Tools/Documents/SSLDCMD-Protocol.md; handler: VirtualChannelSsldCmdHandler.
+        private const string SoftSledCmdChannel = VirtualChannelSsldCmdHandler.ChannelName;
+
+        /// <summary>The SSLDCMD settings registry (spec §5). Stage 1: read-only
+        /// getters; they run on the UI thread. Only keys with a real backing
+        /// value are registered — more (video.zoom, playback.codec/fps, …)
+        /// arrive with the stages that implement them.</summary>
+        private void RegisterSsldSettings(VirtualChannelSsldCmdHandler h) {
+            string B(bool v) => v ? "true" : "false";
+
+            h.Register(new SsldSetting {
+                Key = "avsync.trimms", Type = "int", Applies = "now",
+                Get = () => _extSyncController?.CurrentAudioSyncTrimMs.ToString() ?? "" });
+            h.Register(new SsldSetting {
+                Key = "avsync.baselinems", Type = "int", Applies = "nextmedia",
+                Get = () => SoftSledConfigManager.ReadConfig().AudioSyncOffsetMs.ToString() });
+            h.Register(new SsldSetting {
+                Key = "video.jitterbufferms", Type = "int", Applies = "nextmedia",
+                Get = () => SoftSledConfigManager.ReadConfig().VideoJitterBufferMs.ToString() });
+            h.Register(new SsldSetting {
+                Key = "video.acceleration3d", Type = "bool", Applies = "reconnect",
+                Get = () => B(SoftSledConfigManager.ReadConfig().Enable3DAcceleration) });
+            h.Register(new SsldSetting {
+                Key = "display.fullscreen", Type = "bool", Applies = "now",
+                Get = () => ShellHost is ShellWindow w ? B(w.IsFullScreen) : "" });
+            h.Register(new SsldSetting {
+                Key = "display.overscan", Type = "bool", Applies = "reconnect",
+                Get = () => B(SoftSledConfigManager.ReadConfig().EnableOverscanMargin) });
+            h.Register(new SsldSetting {
+                Key = "audio.uisounds", Type = "bool", Applies = "now",
+                Get = () => B(SoftSledConfigManager.ReadConfig().EnableUiSounds) });
+            h.Register(new SsldSetting {
+                Key = "playback.state", Type = "enum", ReadOnly = true, Applies = "-",
+                Get = () => {
+                    var c = _extSyncController;
+                    if (c == null || !c.IsOpen) return "idle";
+                    return c.IsPaused ? "paused" : "playing";
+                } });
+            h.Register(new SsldSetting {
+                Key = "session.resolution", Type = "string", ReadOnly = true, Applies = "-",
+                Get = () => freeRdpClient?.Bitmap is System.Windows.Media.Imaging.BitmapSource b
+                            ? $"{b.PixelWidth}x{b.PixelHeight}" : "" });
+            h.Register(new SsldSetting {
+                Key = "app.running", Type = "string", ReadOnly = true, Applies = "-",
+                Get = () => ShellHost?.AppLauncher?.RunningAppId ?? "" });
+
+            // ---- Local app launching (WMC "SoftSled Apps" add-in) ----------
+            // `apps` lists ONLY the user-configured LaunchableApps; the host
+            // launches by id, never by path.
+            h.RegisterCommand("apps", req => {
+                var apps = SoftSledConfigManager.ReadConfig().LaunchableApps
+                           ?? new System.Collections.Generic.List<LaunchableApp>();
+                var resp = SsldMessage.Ok(req.RequestId).Add("count", apps.Count.ToString());
+                for (int i = 0; i < apps.Count; i++) {
+                    resp.Add($"app.{i}.id", apps[i].Id ?? "");
+                    resp.Add($"app.{i}.name", apps[i].Name ?? "");
+                    resp.Add($"app.{i}.fav", apps[i].Favourite ? "true" : "false");
+                    // Tile content hash: the add-in names its cached copies
+                    // by it and re-fetches (via `tile`) only when it changes.
+                    resp.Add($"app.{i}.tile", SoftSled.Components.Apps.AppTileRenderer.GetHash(apps[i]));
+                }
+                return resp.Add("running", ShellHost?.AppLauncher?.RunningAppId ?? "");
+            });
+            // `tile id=<id> variant=focus|inactive [offset=N]` -> one chunk of
+            // the 16:9 PNG as base64 (`data`), plus `total` bytes, `offset`,
+            // `hash`. Chunked because a frame is capped at 64 KiB; the caller
+            // repeats with offset += decoded length until offset == total.
+            h.RegisterCommand("tile", req => {
+                string id = req.Get("id");
+                bool allTile = id == SoftSled.Components.Apps.AppTileRenderer.AllAppsId;   // the "All apps" tile
+                var app = allTile ? null : SoftSled.Components.Apps.AppLauncher.Find(id);
+                if (app == null && !allTile)
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, $"no application with id '{id}'").Add("key", "id");
+                string variant = (req.Get("variant") ?? "focus").ToLowerInvariant();
+                if (variant != "focus" && variant != "inactive")
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "variant must be focus or inactive").Add("key", "variant");
+                int.TryParse(req.Get("offset") ?? "0", out int offset);
+                byte[] png = allTile
+                    ? SoftSled.Components.Apps.AppTileRenderer.GetAllAppsPng(variant == "focus")
+                    : SoftSled.Components.Apps.AppTileRenderer.GetPng(app, variant == "focus");
+                if (offset < 0 || offset > png.Length)
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "offset out of range").Add("key", "offset");
+                // 12 KiB raw = ~16 KiB per frame. Large SSLDCMD frames are silently
+                // lost on the way to the host (Win7 HTPC, 2026-11-16: a 23 KiB tile
+                // = ~31 KiB frame arrived; 36 KiB chunks = ~49 KiB frames never did,
+                // so every sync stalled on the first tile over 36 KiB). Keep frames
+                // well under 32 KiB.
+                const int Chunk = 12 * 1024;
+                int n = Math.Min(Chunk, png.Length - offset);
+                return SsldMessage.Ok(req.RequestId)
+                    .Add("hash", allTile ? SoftSled.Components.Apps.AppTileRenderer.AllAppsHash
+                                         : SoftSled.Components.Apps.AppTileRenderer.GetHash(app))
+                    .Add("total", png.Length.ToString())
+                    .Add("offset", offset.ToString())
+                    .Add("data", Convert.ToBase64String(png, offset, n));
+            });
+            h.RegisterAction("app.launch", req => {
+                string id = req.Get("id");
+                if (string.IsNullOrWhiteSpace(id))
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "app.launch needs id=").Add("key", "id");
+                var launcher = ShellHost?.AppLauncher;
+                if (launcher == null)
+                    return SsldMessage.Error(req.RequestId, SsldError.NotAvailable, "launcher not available");
+                var r = launcher.Launch(id);
+                if (r.NotFound) return SsldMessage.Error(req.RequestId, SsldError.BadValue, r.Error).Add("key", "id");
+                if (r.Busy)     return SsldMessage.Error(req.RequestId, SsldError.Busy, r.Error);
+                if (!r.Ok)      return SsldMessage.Error(req.RequestId, SsldError.NotAvailable, r.Error);
+                return SsldMessage.Ok(req.RequestId)
+                    .Add("pid", r.Pid.ToString())
+                    .Add("name", SoftSled.Components.Apps.AppLauncher.Find(id)?.Name ?? "");
+            });
+        }
+
+        private ShellWindow ShellHost => Window.GetWindow(this) as ShellWindow;
 
         private void FreeRdpClient_DataReceived(object sender, DataReceived e) {
             try {
@@ -1181,6 +1434,8 @@ namespace SoftSledWPF.Components.Shell {
                     AvCtrlHandler.ProcessData(e.data);
                 } else if (e.channelName == "splash") {
                     SplashHandler.ProcessData(e.data);
+                } else if (e.channelName == SoftSledCmdChannel) {
+                    SsldCmdHandler.ProcessData(e.data);
                 } else {
                     MessageBox.Show("Unhandled data on channel " + e.channelName);
                     m_logger.LogDebug($"{e.channelName} Bytes: " + BitConverter.ToString(e.data));
@@ -1191,7 +1446,8 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void On_VirtualChannelSend(object sender, VirtualChannelSendArgs e) {
-            freeRdpClient.SendOnVirtualChannel(e.channelName, e.data);
+            if (!freeRdpClient.SendOnVirtualChannel(e.channelName, e.data))
+                m_logger?.LogError($"[vc] send on '{e.channelName}' FAILED ({e.data?.Length ?? 0} B) - data dropped");
 
             //// Additional Code to attempt to start the Splash Handshake
             //if (e.channelName == "devcaps" && e.additional == "BIG") {
@@ -1217,6 +1473,7 @@ namespace SoftSledWPF.Components.Shell {
                 // shellOpen=false (the channel goes away with the socket).
                 _sessionActive = false;
                 try { _splashController?.Reset(); } catch { }
+                try { SsldCmdHandler?.Reset(); } catch { }
             }
 
             Dispatcher.BeginInvoke(new Action(() => {
@@ -1281,7 +1538,13 @@ namespace SoftSledWPF.Components.Shell {
             bool isRui = renderMode == SoftSled.Components.Extender.WMCRenderMode.RUI;
             Dispatcher.BeginInvoke(new Action(() => {
                 if (e.shellOpen) {
-                    if (!isRui) {
+                    if (_alwaysShowRdp) {
+                        // Debug toggle overrides the RUI rule below: show the
+                        // raw framebuffer whatever the render mode. In RUI it
+                        // WILL paint over the splash composition and the video
+                        // plane — that's the trade you asked for.
+                        rdpDisplay.Visibility = Visibility.Visible;
+                    } else if (!isRui) {
                         rdpDisplay.Visibility = Visibility.Visible;
                     } else {
                         // Be defensive — if anything previously
@@ -1299,7 +1562,10 @@ namespace SoftSledWPF.Components.Shell {
                     // seconds before WMC actually loads its UI.
                     HideConnectingOverlay();
                 } else {
-                    rdpDisplay.Visibility = Visibility.Hidden;
+                    // Debug toggle: keep showing the framebuffer after a shell
+                    // close too — that transition is often exactly what's being
+                    // diagnosed.
+                    if (!_alwaysShowRdp) rdpDisplay.Visibility = Visibility.Hidden;
                     // Shell closed. Deliberately do NOT re-show the
                     // connecting overlay here — the curtain should only
                     // appear during the initial session start, not after

@@ -491,9 +491,25 @@ namespace SoftSled.Components.Splash.Objects {
         /// rendering around an explicit focus-window mask instead of
         /// a bit-pattern visibility heuristic.
         /// </summary>
+        /// <remarks>
+        /// The data bits are NOT a visibility signal. They are WMC's
+        /// hit-testing / input flags (ehshell Gadget.UpdateHitTestingFlags ->
+        /// SetRemoteVisualFlags(flags, mask 0x77): 0x11 = input enabled,
+        /// plus 0x06 / 0x60; 0x00700000 = debug flags). A "page-cache" rule
+        /// used to hide any subtree whose bits 0 and 2 were cleared together.
+        /// That was a workaround from when WMC ignored every renderer
+        /// callback and so never tore old pages down; it now does
+        /// (SetVisible / Destroy follow on their own), and the rule was
+        /// actively wrong: opening a modal dialog clears the flags on the
+        /// root containers (value=0 mask=0x00700077 = "no input behind the
+        /// dialog"), which blacked out the whole background.
+        /// </remarks>
         public double ComputeEffectiveOpacity() {
             if (!Visible) return 0.0;
-            return AlphaByte / 255.0;
+            // The tint colour's alpha channel (Visual_SetColor high byte)
+            // multiplies with the explicit SetAlpha byte. Default Color is
+            // opaque White so untinted visuals are unaffected.
+            return (AlphaByte / 255.0) * (Color.A / 255.0);
         }
 
         /// <summary>Update the user-data bits with a value/mask pair
@@ -501,7 +517,6 @@ namespace SoftSled.Components.Splash.Objects {
         /// effective opacity + the bounds clip (bit 5 controls the clip).</summary>
         public void ApplyDataBits(uint value, uint mask) {
             DataBits = (DataBits & ~mask) | (value & mask);
-            DrawingVisual.Opacity = ComputeEffectiveOpacity();
             // Bit 5 (0x20) governs whether the visual clips its children
             // to its own bounds. If the mask touched bit 5 — or if the
             // bit is on and a previous Size set deferred the clip — the
@@ -514,7 +529,24 @@ namespace SoftSled.Components.Splash.Objects {
         // when Size changes (e.g. via Animation[Size]) we can re-paint
         // the same content at the new size — important for stretch-to-
         // visual surface draws (Surface_Draw with dst=(0,0,-1,-1)).
-        private List<Action<DrawingContext, Size>> _cachedOps;
+        // The third op parameter is the visual's tint Color (spec
+        // §2.2.4.6.4 Visual_SetColor) — White = untinted fast path.
+        private List<Action<DrawingContext, Size, Color>> _cachedOps;
+
+        // True when at least one cached op resolves its destination from
+        // the visual's Size at paint time (a stretch-to-visual op). ONLY
+        // such content changes when Size changes; fixed-rect / fractional
+        // content renders byte-for-byte identically regardless of Size, so
+        // a Size animation on a visual whose content is size-independent
+        // can skip the (expensive) per-frame RenderOpen re-rasterization
+        // entirely. Set from the RenderBuilder at SetContent time.
+        public bool ContentDependsOnSize { get; private set; }
+
+        // Size at which _cachedOps were last painted. Lets RepaintContent
+        // coalesce redundant re-rasterizations when an animation ticks the
+        // Size to the same value twice (WMC often over-sends). NaN until
+        // the first paint.
+        private double _lastPaintW = double.NaN, _lastPaintH = double.NaN;
 
         public void SetContentFromRenderBuilder(SplashRenderBuilder rb,
                                                 System.Collections.Generic.IReadOnlyList<SplashGradient> pendingGradients = null) {
@@ -522,6 +554,12 @@ namespace SoftSled.Components.Splash.Objects {
             // Snapshot the RB's ops so RepaintContent can run later with
             // a new Size after the RB has been Clear()'d / re-filled.
             _cachedOps = rb?.SnapshotOps();
+            // Capture whether any op depends on the visual's Size BEFORE
+            // rb.Clear() (below) resets the flag on the shared builder.
+            ContentDependsOnSize = rb?.HasStretchToVisualOp ?? false;
+            // Force the coalescing guard to repaint on the next size-driven
+            // call — content just changed, so the last-painted size is stale.
+            _lastPaintW = double.NaN; _lastPaintH = double.NaN;
             RepaintContent();
             // Apply any gradients that were queued onto this RB via
             // Gradient_Draw (spec §2.2.4.15) as the visual's OpacityMask.
@@ -534,9 +572,19 @@ namespace SoftSled.Components.Splash.Objects {
             // and are tracked separately.
             if (pendingGradients != null && pendingGradients.Count > 0) {
                 var last = pendingGradients[pendingGradients.Count - 1];
+                // AppliedGradientHandle tracks the LAST gradient so the
+                // Gradient_SetOffset / offset-animation rebuild path
+                // (RebuildMasksForGradient) can still find this visual.
+                // Combined-mask visuals are viewport edge-clips, which WMC
+                // does not offset-animate, so tracking only the last is
+                // sufficient in practice.
                 AppliedGradientHandle = last?.Handle ?? 0;
-                var mask = last?.BuildOpacityMask(SizeX, SizeY);
-                DrawingVisual.OpacityMask = mask;
+                // Combine ALL queued gradients (multiplicative) rather than
+                // applying only the last: WMC ships a scroll viewport's clip
+                // as a left+right (or top+bottom) edge-fade PAIR on one RB,
+                // and WPF allows one OpacityMask per visual. Single-gradient
+                // binds take the original BuildOpacityMask path unchanged.
+                DrawingVisual.OpacityMask = SplashGradient.BuildCombinedMask(pendingGradients, SizeX, SizeY);
             } else {
                 // No queued gradients = no mask. Clearing is important so
                 // a previously masked visual that gets re-bound without
@@ -564,12 +612,36 @@ namespace SoftSled.Components.Splash.Objects {
         /// Re-paint the cached RenderBuilder ops onto this visual using
         /// the current Size. No-op if no content has ever been bound.
         /// </summary>
+        /// <summary>
+        /// Re-paint only if the content actually tracks Size and the Size
+        /// has changed since the last paint. Called from the Size-animation
+        /// tick, this skips the per-frame RenderOpen for the common case
+        /// (size-independent content) and coalesces duplicate sizes —
+        /// turning a Size sweep over fixed-rect content from N re-rasters
+        /// into zero. Content whose destination stretches to the visual
+        /// still repaints exactly when the size moves.
+        /// </summary>
+        public void RepaintContentIfSizeAffected() {
+            if (!ContentDependsOnSize) return;
+            double w = SizeX > 0 ? SizeX : 0, h = SizeY > 0 ? SizeY : 0;
+            if (w == _lastPaintW && h == _lastPaintH) return;
+            RepaintContent();
+        }
+
         public void RepaintContent() {
             if (_cachedOps == null) return;
             var bounds = new Size(SizeX > 0 ? SizeX : 0, SizeY > 0 ? SizeY : 0);
+            _lastPaintW = bounds.Width; _lastPaintH = bounds.Height;
+            // Tint (Visual_SetColor, spec §2.2.4.6.4): the RGB channels
+            // modulate the painted content (vector op colors multiply;
+            // images route through a cached multiplied bitmap). The ALPHA
+            // channel is NOT applied here — it folds into the visual's
+            // effective opacity (ComputeEffectiveOpacity) so it composes
+            // with SetAlpha the way a compositing renderer would.
+            var tint = Color.FromRgb(Color.R, Color.G, Color.B);
             using (var dc = DrawingVisual.RenderOpen()) {
                 for (int i = 0; i < _cachedOps.Count; i++) {
-                    _cachedOps[i](dc, bounds);
+                    _cachedOps[i](dc, bounds, tint);
                 }
             }
         }
@@ -621,7 +693,21 @@ namespace SoftSled.Components.Splash.Objects {
     /// </summary>
     internal sealed class SplashRenderBuilder : SplashGenericObject {
 
-        private readonly List<Action<DrawingContext, Size>> _ops = new List<Action<DrawingContext, Size>>();
+        // Op signature: (DrawingContext, visualBounds, tint). The tint is
+        // the consuming visual's Color RGB (spec §2.2.4.6.4) supplied at
+        // paint time by SplashVisual.RepaintContent — White = untinted.
+        private readonly List<Action<DrawingContext, Size, Color>> _ops = new List<Action<DrawingContext, Size, Color>>();
+
+        /// <summary>
+        /// True once any op added to this builder resolves its destination
+        /// from the consuming visual's Size at paint time (the WMC
+        /// <c>dst=(0,0,-1,-1)</c> stretch-to-visual sentinel). The visual
+        /// captures this at SetContent time as
+        /// <see cref="SplashVisual.ContentDependsOnSize"/> so a Size
+        /// animation can skip re-rasterizing size-independent content.
+        /// Reset by <see cref="Clear"/> alongside the ops.
+        /// </summary>
+        public bool HasStretchToVisualOp { get; private set; }
 
         /// <summary>
         /// Gradient handles queued via <c>Gradient_Draw / Gradient_Push rb=this</c>.
@@ -656,6 +742,7 @@ namespace SoftSled.Components.Splash.Objects {
 
         public void Clear() {
             _ops.Clear();
+            HasStretchToVisualOp = false;
             // Pending gradients are SetContent-scoped, not Clear-scoped:
             // WMC sometimes calls Gradient_Draw between Surface_Draw ops
             // and the SetContent that consumes them. Clearing on every
@@ -713,33 +800,107 @@ namespace SoftSled.Components.Splash.Objects {
             return fresh;
         }
 
+        // ---- Tint support (Visual_SetColor, spec §2.2.4.6.4) ----
+        // The tint RGB modulates painted content per-channel. White is the
+        // identity and short-circuits everywhere, so untinted visuals (the
+        // 100% case in current captures — zero SetColor traffic observed)
+        // pay only a three-byte comparison per op.
+
+        private static bool IsWhite(Color tint) => tint.R == 255 && tint.G == 255 && tint.B == 255;
+
+        /// <summary>Per-channel multiply of a draw colour by the visual tint.</summary>
+        private static Color Modulate(Color c, Color tint) {
+            if (IsWhite(tint)) return c;
+            return Color.FromArgb(c.A,
+                (byte)(c.R * tint.R / 255),
+                (byte)(c.G * tint.G / 255),
+                (byte)(c.B * tint.B / 255));
+        }
+
+        // Tinted-bitmap cache: keyed by source bitmap (weak — dies with the
+        // bitmap) then by tint RGB. Tint changes are rare (driven by
+        // SetColor / Color animations), so per-(bitmap,tint) one-off pixel
+        // passes are acceptable; steady-state repaints hit the cache.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BitmapSource, Dictionary<uint, BitmapSource>>
+            s_tintCache = new System.Runtime.CompilerServices.ConditionalWeakTable<BitmapSource, Dictionary<uint, BitmapSource>>();
+
+        // Upper bound on distinct tints cached per source bitmap. A Color
+        // animation drives a DIFFERENT tint every frame, so an uncapped
+        // cache would insert (and hold, via the ConditionalWeakTable, for
+        // the life of the source) a full-image copy per animation frame —
+        // both a per-frame allocation storm and an unbounded leak over a
+        // sweep. Real static usage needs only a handful of distinct tints
+        // (focus/selected/dimmed states), so a small cap keeps the steady
+        // state fully cached while a live animation simply computes-and-
+        // discards past the cap instead of accumulating garbage.
+        private const int TintCachePerSourceCap = 8;
+
+        /// <summary>Return <paramref name="src"/> multiplied by the tint RGB
+        /// (cached), or the source itself for a White tint.</summary>
+        private static BitmapSource TintedIfNeeded(BitmapSource src, Color tint) {
+            if (src == null || IsWhite(tint)) return src;
+            uint key = ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
+            var perSrc = s_tintCache.GetOrCreateValue(src);
+            bool cacheFull;
+            lock (perSrc) {
+                if (perSrc.TryGetValue(key, out var cached)) return cached;
+                cacheFull = perSrc.Count >= TintCachePerSourceCap;
+            }
+            try {
+                BitmapSource bgra = src.Format == PixelFormats.Bgra32
+                    ? src
+                    : new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+                int w = bgra.PixelWidth, h = bgra.PixelHeight;
+                int stride = w * 4;
+                byte[] px = new byte[h * stride];
+                bgra.CopyPixels(px, stride, 0);
+                for (int i = 0; i < px.Length; i += 4) {
+                    px[i]     = (byte)(px[i]     * tint.B / 255);
+                    px[i + 1] = (byte)(px[i + 1] * tint.G / 255);
+                    px[i + 2] = (byte)(px[i + 2] * tint.R / 255);
+                }
+                var tinted = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, px, stride);
+                tinted.Freeze();
+                // Only cache when under the per-source cap. Past it (i.e.
+                // mid color-animation) we return the freshly-tinted bitmap
+                // without storing it — no accumulation, no leak.
+                if (!cacheFull) {
+                    lock (perSrc) {
+                        if (perSrc.Count < TintCachePerSourceCap) perSrc[key] = tinted;
+                    }
+                }
+                return tinted;
+            } catch {
+                return src; // any conversion hiccup → draw untinted rather than nothing
+            }
+        }
+
         public void AddSolid(Rect rect, Color color, bool stretchToVisual = false) {
-            var brush = GetBrush(color);
+            if (stretchToVisual) HasStretchToVisualOp = true;
             if (stretchToVisual) {
-                _ops.Add((dc, b) => {
+                _ops.Add((dc, b, tint) => {
                     if (b.Width > 0 && b.Height > 0)
-                        dc.DrawRectangle(brush, null, new Rect(0, 0, b.Width, b.Height));
+                        dc.DrawRectangle(GetBrush(Modulate(color, tint)), null, new Rect(0, 0, b.Width, b.Height));
                 });
             } else {
-                _ops.Add((dc, _) => dc.DrawRectangle(brush, null, rect));
+                _ops.Add((dc, _, tint) => dc.DrawRectangle(GetBrush(Modulate(color, tint)), null, rect));
             }
         }
 
         public void AddOutline(Rect rect, Color color, double thickness, bool stretchToVisual = false) {
-            var pen = GetPen(color, thickness);
+            if (stretchToVisual) HasStretchToVisualOp = true;
             if (stretchToVisual) {
-                _ops.Add((dc, b) => {
+                _ops.Add((dc, b, tint) => {
                     if (b.Width > 0 && b.Height > 0)
-                        dc.DrawRectangle(null, pen, new Rect(0, 0, b.Width, b.Height));
+                        dc.DrawRectangle(null, GetPen(Modulate(color, tint), thickness), new Rect(0, 0, b.Width, b.Height));
                 });
             } else {
-                _ops.Add((dc, _) => dc.DrawRectangle(null, pen, rect));
+                _ops.Add((dc, _, tint) => dc.DrawRectangle(null, GetPen(Modulate(color, tint), thickness), rect));
             }
         }
 
         public void AddLine(Point a, Point b, Color color, double thickness) {
-            var pen = GetPen(color, thickness);
-            _ops.Add((dc, _) => dc.DrawLine(pen, a, b));
+            _ops.Add((dc, _, tint) => dc.DrawLine(GetPen(Modulate(color, tint), thickness), a, b));
         }
 
         /// <summary>
@@ -752,6 +913,7 @@ namespace SoftSled.Components.Splash.Objects {
         /// </summary>
         public void AddImage(BitmapSource src, Rect srcRect, Rect dstRect, bool stretchToVisual) {
             if (src == null) return;
+            if (stretchToVisual) HasStretchToVisualOp = true;
             BitmapSource toDraw;
             if (srcRect.X == 0 && srcRect.Y == 0
                 && (int)srcRect.Width  == src.PixelWidth
@@ -770,11 +932,43 @@ namespace SoftSled.Components.Splash.Objects {
                     toDraw = src; // fall back to full bitmap on any CroppedBitmap error
                 }
             }
-            _ops.Add((dc, visualBounds) => {
+            _ops.Add((dc, visualBounds, tint) => {
                 Rect dst = stretchToVisual && visualBounds.Width > 0 && visualBounds.Height > 0
                     ? new Rect(0, 0, visualBounds.Width, visualBounds.Height)
                     : dstRect;
-                dc.DrawImage(toDraw, dst);
+                dc.DrawImage(TintedIfNeeded(toDraw, tint), dst);
+            });
+        }
+
+        /// <summary>
+        /// Append a pool-composition image op (SurfacePool_Draw,
+        /// spec §2.2.4.12.1). The surface's sub-image is placed at a
+        /// FRACTIONAL rectangle of the final destination — computed by the
+        /// controller from the surface's pool-placement rect relative to
+        /// the draw's pool-space source rect — so the op works whether the
+        /// destination is explicit or the (0,0,-1,-1) stretch-to-visual
+        /// sentinel resolved at paint time.
+        /// </summary>
+        public void AddImageMapped(BitmapSource src, Rect srcSubRect, Rect dstFraction,
+                                   Rect explicitDst, bool stretchToVisual) {
+            if (src == null) return;
+            if (stretchToVisual) HasStretchToVisualOp = true;
+            BitmapSource cropped = TryCrop(src,
+                (int)srcSubRect.X, (int)srcSubRect.Y,
+                (int)srcSubRect.Width, (int)srcSubRect.Height);
+            if (cropped == null) return;
+            _ops.Add((dc, visualBounds, tint) => {
+                Rect d = stretchToVisual && visualBounds.Width > 0 && visualBounds.Height > 0
+                    ? new Rect(0, 0, visualBounds.Width, visualBounds.Height)
+                    : explicitDst;
+                if (d.Width <= 0 || d.Height <= 0) return;
+                var target = new Rect(
+                    d.X + dstFraction.X * d.Width,
+                    d.Y + dstFraction.Y * d.Height,
+                    dstFraction.Width  * d.Width,
+                    dstFraction.Height * d.Height);
+                if (target.Width <= 0 || target.Height <= 0) return;
+                dc.DrawImage(TintedIfNeeded(cropped, tint), target);
             });
         }
 
@@ -804,6 +998,7 @@ namespace SoftSled.Components.Splash.Objects {
                                       float gridY1, float gridY2,
                                       Rect dstRect, bool stretchToVisual) {
             if (src == null) return;
+            if (stretchToVisual) HasStretchToVisualOp = true;
             int srcW = src.PixelWidth;
             int srcH = src.PixelHeight;
             // Clamp grid values into [0, srcDim) and ensure the two
@@ -834,12 +1029,18 @@ namespace SoftSled.Components.Splash.Objects {
             BitmapSource b  = TryCrop(src, x1,        srcH - y2,   centerW, y2);
             BitmapSource br = TryCrop(src, srcW - x2, srcH - y2,   x2,      y2);
 
-            _ops.Add((dc, visualBounds) => {
+            _ops.Add((dc, visualBounds, tint) => {
                 Rect dst = stretchToVisual && visualBounds.Width > 0 && visualBounds.Height > 0
                     ? new Rect(0, 0, visualBounds.Width, visualBounds.Height)
                     : dstRect;
                 double dw = dst.Width, dh = dst.Height;
                 if (dw <= 0 || dh <= 0) return;
+                // Tint each slice through the shared cache (no-op for White).
+                BitmapSource tl2 = TintedIfNeeded(tl, tint), t2 = TintedIfNeeded(t, tint),
+                             tr2 = TintedIfNeeded(tr, tint), l2 = TintedIfNeeded(l, tint),
+                             c2  = TintedIfNeeded(c, tint),  r2 = TintedIfNeeded(r, tint),
+                             bl2 = TintedIfNeeded(bl, tint), b2 = TintedIfNeeded(b, tint),
+                             br2 = TintedIfNeeded(br, tint);
 
                 // Corners stay at original pixel size, but if the dest
                 // is too small to fit both, shrink them proportionally
@@ -859,15 +1060,15 @@ namespace SoftSled.Components.Splash.Objects {
                 double yM = dst.Y + topH;
                 double yB = dst.Y + topH + centerDH;
 
-                if (tl != null && leftW    > 0 && topH    > 0) dc.DrawImage(tl, new Rect(xL, yT, leftW,    topH));
-                if (t  != null && centerDW > 0 && topH    > 0) dc.DrawImage(t,  new Rect(xC, yT, centerDW, topH));
-                if (tr != null && rightW   > 0 && topH    > 0) dc.DrawImage(tr, new Rect(xR, yT, rightW,   topH));
-                if (l  != null && leftW    > 0 && centerDH> 0) dc.DrawImage(l,  new Rect(xL, yM, leftW,    centerDH));
-                if (c  != null && centerDW > 0 && centerDH> 0) dc.DrawImage(c,  new Rect(xC, yM, centerDW, centerDH));
-                if (r  != null && rightW   > 0 && centerDH> 0) dc.DrawImage(r,  new Rect(xR, yM, rightW,   centerDH));
-                if (bl != null && leftW    > 0 && bottomH > 0) dc.DrawImage(bl, new Rect(xL, yB, leftW,    bottomH));
-                if (b  != null && centerDW > 0 && bottomH > 0) dc.DrawImage(b,  new Rect(xC, yB, centerDW, bottomH));
-                if (br != null && rightW   > 0 && bottomH > 0) dc.DrawImage(br, new Rect(xR, yB, rightW,   bottomH));
+                if (tl2 != null && leftW    > 0 && topH    > 0) dc.DrawImage(tl2, new Rect(xL, yT, leftW,    topH));
+                if (t2  != null && centerDW > 0 && topH    > 0) dc.DrawImage(t2,  new Rect(xC, yT, centerDW, topH));
+                if (tr2 != null && rightW   > 0 && topH    > 0) dc.DrawImage(tr2, new Rect(xR, yT, rightW,   topH));
+                if (l2  != null && leftW    > 0 && centerDH> 0) dc.DrawImage(l2,  new Rect(xL, yM, leftW,    centerDH));
+                if (c2  != null && centerDW > 0 && centerDH> 0) dc.DrawImage(c2,  new Rect(xC, yM, centerDW, centerDH));
+                if (r2  != null && rightW   > 0 && centerDH> 0) dc.DrawImage(r2,  new Rect(xR, yM, rightW,   centerDH));
+                if (bl2 != null && leftW    > 0 && bottomH > 0) dc.DrawImage(bl2, new Rect(xL, yB, leftW,    bottomH));
+                if (b2  != null && centerDW > 0 && bottomH > 0) dc.DrawImage(b2,  new Rect(xC, yB, centerDW, bottomH));
+                if (br2 != null && rightW   > 0 && bottomH > 0) dc.DrawImage(br2, new Rect(xR, yB, rightW,   bottomH));
             });
         }
 
@@ -884,7 +1085,7 @@ namespace SoftSled.Components.Splash.Objects {
         }
 
         public void PaintInto(DrawingContext dc, Size visualBounds) {
-            foreach (var op in _ops) op(dc, visualBounds);
+            foreach (var op in _ops) op(dc, visualBounds, Colors.White);
         }
 
         /// <summary>
@@ -892,8 +1093,8 @@ namespace SoftSled.Components.Splash.Objects {
         /// SetContent time to cache the ops independently of the RB
         /// (which is about to be Clear()'d).
         /// </summary>
-        public List<Action<DrawingContext, Size>> SnapshotOps() {
-            return new List<Action<DrawingContext, Size>>(_ops);
+        public List<Action<DrawingContext, Size, Color>> SnapshotOps() {
+            return new List<Action<DrawingContext, Size, Color>>(_ops);
         }
     }
 
@@ -1078,6 +1279,16 @@ namespace SoftSled.Components.Splash.Objects {
     /// </summary>
     internal sealed class SplashDataBuffer : SplashGenericObject {
         public byte[] Bytes { get; }
+
+        /// <summary>Owner callback (objcb) + context (ctxcb) registered via
+        /// DataBuffer_RegisterOwner (spec §2.2.4.1.1). When the buffer's
+        /// usage completes, the controller sends
+        /// LocalDataBufferCallback_OnComplete (§2.2.5.9) addressed to this
+        /// pair so the server can reclaim its copy. Zero = no owner
+        /// registered (complete-and-release still drops our copy).</summary>
+        public uint OwnerObj { get; set; }
+        public uint OwnerCtx { get; set; }
+
         public SplashDataBuffer(uint handle, byte[] bytes)
             : base(handle, SplashClassKind.DataBuffer, "DataBuffer") {
             Bytes = bytes ?? new byte[0];
@@ -1111,6 +1322,23 @@ namespace SoftSled.Components.Splash.Objects {
         /// (set when <c>SoundBuffer_LoadSoundData</c> fires).
         /// 0 until the load completes.</summary>
         public uint DataBufferHandle { get; set; }
+
+        // ---- SoundHeader (spec §2.2.6.11), parsed from
+        // XAudSoundDevice_CreateSoundBuffer. Drives the playback format
+        // instead of the historic hardcoded 44.1 kHz/16-bit/stereo
+        // assumption. Zero = header absent/implausible → player falls
+        // back to its defaults.
+        public int FormatTag     { get; set; }
+        public int Channels      { get; set; }
+        public int SampleRate    { get; set; }
+        public int BitsPerSample { get; set; }
+
+        /// <summary>Owner callback (objcb/ctxcb) from CreateSoundBuffer.
+        /// After LoadSoundData succeeds the controller sends
+        /// LocalSoundBufferCallback_OnSoundBufferReady (§2.2.5.2) to this
+        /// pair. Zero = none registered.</summary>
+        public uint OwnerObj { get; set; }
+        public uint OwnerCtx { get; set; }
 
         /// <summary>The actual sound bytes — typically a complete WAV file
         /// (RIFF/WAVE header + PCM data) for splash UI sounds, but the
@@ -1184,6 +1412,25 @@ namespace SoftSled.Components.Splash.Objects {
         public uint            Format        { get; set; }
         public bool            ContentValid  { get; set; }
 
+        // ---- Atlas placement (live since fAllowDynamicPool=1) ----
+        // Surface_RemapLocation (spec §2.2.4.11.4): this surface's
+        // rectangle INSIDE its pool's shared sheet, in pool pixels.
+        // Needed to resolve pool-space coordinates (SurfacePool_Draw
+        // source rects) back to member surfaces. NOTE: for rotated
+        // storage the rect's dims are the ROTATED (swapped) dims.
+        public int  PoolRectX { get; set; }
+        public int  PoolRectY { get; set; }
+        public int  PoolRectW { get; set; }
+        public int  PoolRectH { get; set; }
+        public bool HasPoolRect { get; set; }
+
+        // Surface_SetRotation (spec §2.2.4.11.7): content stored rotated
+        // 90° inside the pool for tighter packing. Our per-surface
+        // bitmaps keep the LOGICAL orientation (the Rasterizer upload
+        // arrives unrotated), so this flag only matters when resolving
+        // pool-space coordinates.
+        public bool StoredRotated { get; set; }
+
         public SplashSurface(uint handle, string className)
             : base(handle, SplashClassKind.Surface, className) { }
 
@@ -1253,13 +1500,7 @@ namespace SoftSled.Components.Splash.Objects {
             if (Stops.Count == 0) return;
             bool first = true;
             foreach (var s in Stops) {
-                double px;
-                switch (s.Relative) {
-                    case 1:  px = axisLen + s.Position; break;
-                    case 4:
-                    case 0:
-                    default: px = s.Position; break;
-                }
+                double px = StopBasePx(s, axisLen);
                 px += Offset;
                 if (first) { minPx = maxPx = px; first = false; }
                 else {
@@ -1321,13 +1562,7 @@ namespace SoftSled.Components.Splash.Objects {
             var coords = new (double Pixel, float Value)[Stops.Count];
             for (int i = 0; i < Stops.Count; i++) {
                 var s = Stops[i];
-                double px;
-                switch (s.Relative) {
-                    case 1:  px = axisLen + s.Position; break;   // from max corner
-                    case 4:  // global — best-effort treat as local-min
-                    case 0:
-                    default: px = s.Position; break;             // from min corner
-                }
+                double px = StopBasePx(s, axisLen);
                 coords[i] = (px + Offset, s.Value);
             }
             // Sort by pixel position so the gradient is monotone.
@@ -1416,6 +1651,159 @@ namespace SoftSled.Components.Splash.Objects {
                 // Hold the end values past the explicit stops so a fade
                 // from 0..1 over a small range stays at 1 across the rest
                 // of the visual (otherwise WPF tiles by default).
+                SpreadMethod = GradientSpreadMethod.Pad,
+            };
+            brush.Freeze();
+            return brush;
+        }
+
+        /// <summary>
+        /// Resolve a stop to an absolute pixel coordinate along the axis
+        /// (mirrors <see cref="BuildOpacityMask"/>'s per-stop switch,
+        /// including <see cref="Offset"/>).
+        /// </summary>
+        private double ResolveStopPx(Stop s, double axisLen) {
+            return StopBasePx(s, axisLen) + Offset;
+        }
+
+        /// <summary>
+        /// Pixel position of a stop along the gradient axis, before
+        /// <see cref="Offset"/>, per the stop's <c>relative</c> space
+        /// (MS-RRSP2 §2.2.4.15.5):
+        /// <list type="bullet">
+        ///   <item>0 = the visual's logical rectangle min</item>
+        ///   <item>1 = the visual's logical rectangle max</item>
+        ///   <item>2 = the mesh's min extent</item>
+        ///   <item>3 = the mesh's max extent</item>
+        ///   <item>4 = global space</item>
+        /// </list>
+        /// The "mesh" is the geometry the gradient is drawn with. WMC uses
+        /// 2/3 for the trailing fade on truncated text (e.g. the recording
+        /// titles on the Scheduled page: <c>1@-30, 0@0</c>, both
+        /// <c>relative=3</c>), where the text is drawn stretch-to-visual, so
+        /// the mesh extent IS the visual's rectangle. We therefore resolve
+        /// 2/3 against the visual's bounds. Previously they fell through to
+        /// "absolute from min", which put that fade at x = -30..0 and masked
+        /// the whole title to transparent.
+        /// Global (4) is still treated as local-min: there is no
+        /// global-to-local transform available here.
+        /// </summary>
+        private static double StopBasePx(Stop s, double axisLen) {
+            switch (s.Relative) {
+                case 1:                                      // visual max
+                case 3:  return axisLen + s.Position;        // mesh max
+                case 0:                                      // visual min
+                case 2:                                      // mesh min
+                case 4:                                      // global (best effort)
+                default: return s.Position;
+            }
+        }
+
+        /// <summary>
+        /// Interpolated alpha (0..1) this gradient would apply at absolute
+        /// pixel <paramref name="px"/>, with Pad spread (clamped to the
+        /// first/last stop value outside the stop range) — matching the
+        /// <see cref="GradientSpreadMethod.Pad"/> brushes we build. Used by
+        /// <see cref="BuildCombinedMask"/> to multiply several gradients'
+        /// masks together.
+        /// </summary>
+        private double AlphaAt(double px, double axisLen) {
+            int n = Stops.Count;
+            if (n == 0) return 1.0; // no stops = fully opaque (identity)
+            var arr = new (double Px, double Val)[n];
+            for (int i = 0; i < n; i++)
+                arr[i] = (ResolveStopPx(Stops[i], axisLen), Stops[i].Value);
+            System.Array.Sort(arr, (a, b) => a.Px.CompareTo(b.Px));
+            if (px <= arr[0].Px)     return Clamp01(arr[0].Val);
+            if (px >= arr[n - 1].Px) return Clamp01(arr[n - 1].Val);
+            for (int i = 0; i < n - 1; i++) {
+                if (px >= arr[i].Px && px <= arr[i + 1].Px) {
+                    double span = arr[i + 1].Px - arr[i].Px;
+                    double t = span > 1e-9 ? (px - arr[i].Px) / span : 0.0;
+                    return Clamp01(arr[i].Val + (arr[i + 1].Val - arr[i].Val) * t);
+                }
+            }
+            return Clamp01(arr[n - 1].Val);
+        }
+
+        private static double Clamp01(double v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+
+        /// <summary>
+        /// Build a single OpacityMask that is the MULTIPLICATIVE combination
+        /// of several gradients' masks against one visual size. WMC ships a
+        /// scroll viewport's edge clip as a PAIR of gradients drawn onto the
+        /// same RenderBuilder — a fade-in from the leading edge plus a
+        /// fade-out at the trailing edge — but WPF allows only one
+        /// OpacityMask per visual. Applying only the last (the prior
+        /// behaviour) clipped just one edge, so content scrolled off the
+        /// other edge stayed visible (the recorded-TV popup tab strip
+        /// bleeding past the popup's left edge).
+        ///
+        /// <para>Same-orientation gradients are merged into one
+        /// LinearGradientBrush whose alpha at each sampled position is the
+        /// product of every gradient's alpha there (the correct meaning of
+        /// stacking opacity masks). For the both-edges case this yields
+        /// stops 0@0, 1@lead, 1@(len-trail), 0@len — transparent at both
+        /// ends, opaque in the middle. Mixed-orientation sets can't be a
+        /// single linear brush, so they fall back to the last gradient's
+        /// mask (unchanged from before). A single gradient also takes the
+        /// original path, so all one-mask cases (home-row window masks, EPG
+        /// bound, title fades) are byte-for-byte unchanged.</para>
+        /// </summary>
+        public static Brush BuildCombinedMask(
+                System.Collections.Generic.IReadOnlyList<SplashGradient> grads,
+                double w, double h) {
+            if (grads == null || grads.Count == 0) return null;
+            if (grads.Count == 1) return grads[0].BuildOpacityMask(w, h);
+            if (w <= 0 || h <= 0) return null;
+
+            var dir = grads[0].Direction;
+            for (int i = 1; i < grads.Count; i++)
+                if (grads[i].Direction != dir)
+                    return grads[grads.Count - 1].BuildOpacityMask(w, h); // mixed → last
+
+            double axisLen = dir == Orientation.Horizontal ? w : h;
+
+            // Union of every gradient's stop positions (plus the axis ends),
+            // so the piecewise-linear product is sampled wherever any input
+            // has a knee.
+            var posSet = new System.Collections.Generic.SortedSet<double>();
+            posSet.Add(0); posSet.Add(axisLen);
+            foreach (var g in grads)
+                foreach (var s in g.Stops)
+                    posSet.Add(g.ResolveStopPx(s, axisLen));
+
+            var pts = new System.Collections.Generic.List<(double Px, double A)>(posSet.Count);
+            foreach (var px in posSet) {
+                double a = 1.0;
+                foreach (var g in grads) a *= g.AlphaAt(px, axisLen);
+                pts.Add((px, a));
+            }
+
+            double minPx = pts[0].Px, maxPx = pts[pts.Count - 1].Px;
+            if (Math.Abs(maxPx - minPx) < 0.001) {
+                byte a0 = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(pts[0].A * 255)));
+                var solid = new SolidColorBrush(Color.FromArgb(a0, 0xFF, 0xFF, 0xFF));
+                solid.Freeze();
+                return solid;
+            }
+
+            var sc = new GradientStopCollection();
+            foreach (var p in pts) {
+                double t = (p.Px - minPx) / (maxPx - minPx);
+                byte a = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(p.A * 255)));
+                sc.Add(new GradientStop(Color.FromArgb(a, 0xFF, 0xFF, 0xFF), t));
+            }
+            sc.Freeze();
+
+            Point start, end;
+            if (dir == Orientation.Horizontal) {
+                start = new Point(minPx, h * 0.5); end = new Point(maxPx, h * 0.5);
+            } else {
+                start = new Point(w * 0.5, minPx); end = new Point(w * 0.5, maxPx);
+            }
+            var brush = new LinearGradientBrush(sc, start, end) {
+                MappingMode  = BrushMappingMode.Absolute,
                 SpreadMethod = GradientSpreadMethod.Pad,
             };
             brush.Freeze();

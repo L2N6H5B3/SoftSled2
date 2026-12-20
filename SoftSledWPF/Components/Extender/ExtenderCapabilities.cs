@@ -66,6 +66,7 @@ namespace SoftSled.Components.Extender {
             // DVD
             Capabilities.Add(new DeviceCapability("DRC", "Is DVD burning allowed?", "DVD", false));
             Capabilities.Add(new DeviceCapability("DVD", "Is DVD playback allowed?", "DVD", true));
+
             #endregion ########################################################
 
             #region Extender ##################################################
@@ -136,7 +137,6 @@ namespace SoftSled.Components.Extender {
             Capabilities.Add(new DeviceCapability("TBA", "Is a Toolbar allowed?", "UI", config.EnableToolbar));
             Capabilities.Add(new DeviceCapability("TBP", "Is Toolbar persistent?", "UI", false));
             Capabilities.Add(new DeviceCapability("TVS", "Is a TV skin used?", "UI", config.UseTvSkin));
-
 
             #endregion ########################################################
 

@@ -1,4 +1,4 @@
-using FFmpeg.AutoGen;
+﻿using FFmpeg.AutoGen;
 using SoftSled.Components.Diagnostics;
 using System;
 using System.Collections.Concurrent;
@@ -48,13 +48,42 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         private readonly int _blockAlign;
         private readonly int _bitRate;
         private readonly byte[] _extradata;
+        // Deep input queue: with decode backpressure (see WorkerLoop) coded MAUs
+        // accumulate here while we decode at the device's real drain rate. WMPNss
+        // front-loads audio far ahead (CDB≈200s of coded audio) and IGNORES our
+        // BFR buffer report, so the reservoir must be able to hold that burst —
+        // otherwise drop-oldest would discard imminent audio (a glitch). 16384
+        // MP2 frames ≈ 390s; each entry is a small compressed MAU (~1KB), so the
+        // worst-case memory is a few MB. Flush() empties it on seek/trick-play.
         private readonly BlockingCollection<QueuedPacket> _queue
-            = new BlockingCollection<QueuedPacket>(boundedCapacity: 256);
+            = new BlockingCollection<QueuedPacket>(boundedCapacity: 16384);
 
         private AVCodecContext* _ctx;
         private SwrContext* _swr;
         private Thread _worker;
         private bool _disposed;
+
+        // Pause gate. Set = running; reset = paused. The worker blocks on this
+        // before consuming each packet, so a Pause() holds decoding (and keeps
+        // the input queue + already-decoded buffers intact) without tearing the
+        // decoder down. Starts set (running). Dispose sets it so a paused worker
+        // can unblock and exit cleanly.
+        private readonly ManualResetEventSlim _runGate = new ManualResetEventSlim(true);
+
+        // Decode backpressure. Set by the controller to () => renderer.BufferedMs.
+        // The worker holds coded MAUs in the (deep) input queue instead of
+        // decoding them while the renderer already has >= PcmHighWaterMs of PCM
+        // buffered — so we consume at the device's drain rate, not the server's
+        // (over-)delivery rate. Without this, WMPNss's ~121% audio flood overran
+        // the 5s PCM buffer, dropping ~19% of frames and skewing audio ahead of
+        // video (the sync wobble ~25-30s in). Null → no backpressure (decode as
+        // fast as MAUs arrive, the pre-fix behaviour).
+        public Func<int> PcmBufferedMsProvider { get; set; }
+        private const int PcmHighWaterMs = 2000; // ~TD; Xbox holds its audio buffer near here
+
+        // Set by Flush() (any thread); honoured on the worker thread before the
+        // next decode (avcodec_flush_buffers is not thread-safe).
+        private int _flushRequested;
 
         // Output-format readiness. The first decoded frame tells us
         // the decoder's native sample_rate / channels; we configure
@@ -72,7 +101,17 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         /// the engine-time PTS of the source packet (we don't
         /// re-derive it from frame->pts because for MP3 over RFC 2250
         /// the wire-side RTP timestamp IS the authoritative PTS).</summary>
-        public event Action<byte[], int, long> OnPcm;
+        /// <para>The 4th arg is the sync EPOCH the source packet was submitted
+        /// under. Stamped at submit time, not emit time, so a packet queued before
+        /// a seek stays stale even if it decodes after the flush — that in-flight
+        /// PCM is exactly what used to re-anchor the renderer's gap tracker on the
+        /// OLD timeline after a seek (spurious multi-second silence fill).</para>
+        /// <para>Stage B: the 5th arg is the file-global CONTENT time (B57/NPT,
+        /// ms) of the source MAU, carried in parallel with the wire pts. -1 when
+        /// the stream carries no content clock. The renderer runs its gap tracker
+        /// and clock on this instead of the wire pts, so a pause/seek jump in the
+        /// Send-Time wire clock no longer looks like missing content.</para>
+        public event Action<byte[], int, long, long, long> OnPcm;
 
         public LibAvAudioDecoder(AVCodecID codecId, Logger log)
             : this(codecId, log, hintSampleRate: 0, hintChannels: 0) { }
@@ -164,7 +203,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             _worker.Start();
         }
 
-        public void SubmitPacket(byte[] data, long ptsMs) {
+        public void SubmitPacket(byte[] data, long ptsMs, long epoch, long contentMs) {
             if (_disposed || data == null || data.Length == 0) return;
 
             // Diagnostics: log first MAU's first 64 bytes so we can
@@ -185,11 +224,11 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             Interlocked.Add(ref _statPacketsIn, 1);
             Interlocked.Add(ref _statBytesIn, data.Length);
 
-            if (!_queue.TryAdd(new QueuedPacket { Data = data, PtsMs = ptsMs })) {
+            if (!_queue.TryAdd(new QueuedPacket { Data = data, PtsMs = ptsMs, Epoch = epoch, ContentMs = contentMs })) {
                 // Queue full — drop oldest, retry. Bounded backpressure
                 // matches the LibAvDecoder pattern: better to lose old
                 // audio than to block the depacketizer.
-                if (_queue.TryTake(out _)) _queue.TryAdd(new QueuedPacket { Data = data, PtsMs = ptsMs });
+                if (_queue.TryTake(out _)) _queue.TryAdd(new QueuedPacket { Data = data, PtsMs = ptsMs, Epoch = epoch, ContentMs = contentMs });
             }
         }
 
@@ -224,18 +263,42 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             _log?.LogInfo($"[libav-audio] stats: pktsIn={pktsIn} bytesIn={bytesIn} " +
                           $"framesOut={framesOut} pcmBytesOut={pcmBytesOut} " +
                           $"({pctOfRealTime:F1}% of {expectedBytesPerSec}B/s expected) " +
-                          $"window={elapsed}ms");
+                          $"queueDepth={_queue.Count} window={elapsed}ms");
         }
 
         public void Complete() {
             try { _queue.CompleteAdding(); } catch { }
         }
 
+        /// <summary>Hold decoding (worker blocks before consuming the next
+        /// packet). The input queue and already-decoded output are retained;
+        /// no CPU is spent while paused. Idempotent.</summary>
+        public void Pause() { if (!_disposed) _runGate.Reset(); }
+
+        /// <summary>Resume decoding after <see cref="Pause"/>. Idempotent.</summary>
+        public void Resume() { if (!_disposed) _runGate.Set(); }
+
+        /// <summary>Discard all queued (undecoded) coded MAUs and reset the
+        /// codec's internal buffers. Called on seek / trick-play so the deep
+        /// input-queue reservoir doesn't replay stale pre-seek audio at the new
+        /// position. Safe from any thread: the queue drain is lock-free; the
+        /// codec flush is deferred to the worker thread via <c>_flushRequested</c>
+        /// (avcodec_flush_buffers is not thread-safe).</summary>
+        public void Flush() {
+            if (_disposed) return;
+            while (_queue.TryTake(out _)) { }
+            Interlocked.Exchange(ref _flushRequested, 1);
+        }
+
         public void Dispose() {
             if (_disposed) return;
             _disposed = true;
+            // Release the pause gate FIRST so a paused worker unblocks and can
+            // observe CompleteAdding / _disposed and exit (else Join deadlocks).
+            try { _runGate.Set(); } catch { }
             try { _queue.CompleteAdding(); } catch { }
             try { _worker?.Join(2000); } catch { }
+            try { _runGate.Dispose(); } catch { }
             try { _queue.Dispose(); } catch { }
             if (_swr != null) {
                 SwrContext* tmp = _swr;
@@ -263,13 +326,41 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             }
             try {
                 foreach (var qp in _queue.GetConsumingEnumerable()) {
+                    // Block here while paused — the packet just dequeued is held
+                    // in `qp` (not lost) and processed once resumed. During a
+                    // pause RTSP is also stopped, so no further packets arrive
+                    // and the queue simply holds.
+                    _runGate.Wait();
+                    if (_disposed) break;
+
+                    // Backpressure: don't decode ahead of real time. While the
+                    // renderer already holds >= PcmHighWaterMs of PCM, wait — the
+                    // server's front-load stays in the (deep) coded queue rather
+                    // than overflowing the PCM buffer. The held `qp` decodes as
+                    // soon as the device drains below the mark.
+                    var probe = PcmBufferedMsProvider;
+                    if (probe != null) {
+                        while (!_disposed && probe() >= PcmHighWaterMs) {
+                            _runGate.Wait();               // honour pause during the wait
+                            if (_disposed) break;
+                            Thread.Sleep(8);
+                        }
+                        if (_disposed) break;
+                    }
+
+                    // Seek/trick-play flushed us: reset codec state (worker-thread
+                    // only — avcodec_flush_buffers is not thread-safe).
+                    if (Interlocked.Exchange(ref _flushRequested, 0) == 1) {
+                        ffmpeg.avcodec_flush_buffers(_ctx);
+                    }
+
                     SendPacket(pkt, qp);
-                    DrainFrames(frame, qp.PtsMs);
+                    DrainFrames(frame, qp.PtsMs, qp.Epoch, qp.ContentMs);
                     MaybeEmitStats();
                 }
                 // Flush
                 ffmpeg.avcodec_send_packet(_ctx, null);
-                DrainFrames(frame, 0);
+                DrainFrames(frame, 0, long.MaxValue, -1);   // EOF drain: never epoch-gated, no content
             } catch (Exception ex) {
                 _log?.LogError($"[libav-audio] worker exception: {ex.Message}");
             } finally {
@@ -299,7 +390,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         private bool _formatReadyFired;
         private byte[] _outBuf;
 
-        private void DrainFrames(AVFrame* frame, long ptsMs) {
+        private void DrainFrames(AVFrame* frame, long ptsMs, long epoch, long contentMs) {
             while (true) {
                 int ret = ffmpeg.avcodec_receive_frame(_ctx, frame);
                 if (ret == ffmpeg.AVERROR(ffmpeg.EAGAIN) || ret == ffmpeg.AVERROR_EOF) return;
@@ -354,7 +445,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 Interlocked.Add(ref _statFramesOut, 1);
                 Interlocked.Add(ref _statPcmBytesOut, producedBytes);
                 try {
-                    OnPcm?.Invoke(_outBuf, producedBytes, ptsMs);
+                    OnPcm?.Invoke(_outBuf, producedBytes, ptsMs, epoch, contentMs);
                 } catch (Exception ex) {
                     _log?.LogError($"[libav-audio] OnPcm threw: {ex.Message}");
                 }
@@ -411,6 +502,8 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         private struct QueuedPacket {
             public byte[] Data;
             public long PtsMs;
+            public long Epoch;   // sync epoch at submit time (see OnPcm)
+            public long ContentMs;   // file-global content time of the MAU (-1 = none)
         }
     }
 }

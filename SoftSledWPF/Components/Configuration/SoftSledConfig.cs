@@ -33,116 +33,74 @@ namespace SoftSled.Components.Configuration {
         public bool EnableRemoteRendering = true;
         public bool EnableOverscanMargin = false;
         public bool Enable2DAnimations = true;
-        // Default OFF: intense animations are only used when Remote Rendering
-        // is off (GDI), where every animation frame streams over RDP and can
-        // overwhelm the link. "Minimal" (2D on, Intense off) is the safer
-        // default and what the setup wizard recommends.
+        // When true (default) video is composited on the GPU via a
+        // Direct3D9Ex-backed D3DImage (D3DImagePresenter). When false, video
+        // falls back to a plain WPF WriteableBitmap (WriteableBitmapPresenter) —
+        // no GPU surface. Useful on machines where the D3D path is unavailable
+        // or misbehaves (RDP sessions, old/virtual GPUs). If 3D is enabled but
+        // the D3D device can't be created, the session auto-falls back to the
+        // software presenter so video still renders. Takes effect next session.
+        public bool Enable3DAcceleration = true;
         public bool EnableIntenseAnimations = false;
-
-        // True once the first-run setup wizard (FirstRunSetupPage) has been
-        // completed or skipped. The shell shows the wizard on launch while
-        // this is false; the wizard sets it true on finish. Re-runnable any
-        // time from the first item in Settings.
         public bool InitialSetupComplete = false;
-
-        // Drives the MS-MCCAP "TVS" capability ("Is a TV skin used?") in
-        // ExtenderCapabilities — tells WMC to present its 10-foot TV skin.
-        // Set by the setup wizard when the user says they're on a TV.
         public bool UseTvSkin = false;
-
-        // Shell-level UI preferences (read by ShellWindow at startup).
-        // RunFullScreen: launch the shell maximized with no window
-        // decorations (WindowStyle=None). F11 toggles this at runtime
-        // without rewriting the persisted value.
-        // AutoStartWmcOnOpen: when paired, immediately jump from the
-        // landing page into the Extender session on launch (skips the
-        // 'Start Extender' menu click). Has no effect when unpaired —
-        // the user always has to confirm the pairing flow.
         public bool RunFullScreen = true;
         public bool AutoStartWmcOnOpen = false;
-
-        // When true, shutting down the WMC session (host-initiated
-        // disconnect or session-failed) closes the SoftSled application
-        // instead of returning to the landing page. ESC always returns
-        // to landing regardless — this only governs the host-driven
-        // disconnect path so a user navigating back doesn't accidentally
-        // quit.
+        public bool LockWindowAspectRatio = true;
+        public bool MediaPlaybackModeEnabled = false;
+        public bool KeepScreenAwake = true;
         public bool CloseOnWmcClose = false;
-
+        public bool MinimizeToTray = false;
+        public bool ShowCloseOption = true;
+        public BootStartMode BootStartMode = BootStartMode.Off;
         public bool EnableHdContent = true;
-
-        // UI experience toggles. Surfaced in the new 'UI' sub-page in
-        // settings and read by the WMC devcaps handshake / future
-        // SoftSled-side UI behaviour.
         public bool EnableUiSounds = true;
         public bool EnablePopups   = true;
         public bool EnableToolbar  = true;
-
-        // When false, WPF mouse events on the RDP display surface are not
-        // forwarded into the session. Useful when running on a laptop whose
-        // touchpad fires near the screen edge, or for couch-only use where
-        // an accidental click would interrupt navigation. Keyboard is
-        // unaffected. Default ON.
         public bool EnableMouseInput = true;
-
-        // When true, the on-screen log overlay (loggerTextBox in
-        // ExtenderSessionControl) is visible at session start. Independently
-        // toggleable at runtime via Ctrl+L. Default OFF — the overlay is
-        // a developer diagnostic, not something the average couch user
-        // wants on top of the WMC UI.
-        public bool EnableLogger = false;
-
-        // Play splash-channel UI sound effects (Sound_Play / SoundBuffer_LoadSoundData
-        // from MS-RRSP2 §2.2.4.19/§2.2.4.20). WMC's MCE shell ships
-        // navigation clicks / focus chimes / error sounds through the splash
-        // channel as well as through the RDP fast-path 0x0D audio updates
-        // that WmcFastpathAudioPlayer already plays. Both channels may carry
-        // the same sounds — enabling this can produce audible doubling.
-        // Default ON so newly-implemented UI feedback is heard; flip OFF if
-        // every navigation click sounds twice.
         public bool EnableSplashAudio = true;
-
-        // Per-virtual-channel + fastpath log toggles. Each gates whether
-        // the corresponding handler's diagnostic output reaches the
-        // logger (and the on-screen overlay). Persisted only — no
-        // call sites consume these yet; the handlers still log
-        // unconditionally. Wire-up is intentionally deferred until the
-        // per-channel volume becomes a problem worth filtering. Default
-        // OFF so a future enable doesn't surprise users with a wall of
-        // text.
         public bool LogDevCapsChannel = false;
         public bool LogMcxSessChannel = false;
         public bool LogAvCtrlChannel  = false;
+        public bool LogSsldCmdChannel = false;
         public bool LogRdpFastpath    = false;
-
-        // Gates the A/V playback log group: FFME (Media.Open/Close, MediaOpened/Failed),
-        // the FFME and external-sync controllers, the libav decoder throughput,
-        // the [zoom] mode log, and the [surface-router] info lines. Defaulted ON
-        // so existing behaviour is preserved when users upgrade; flip OFF when
-        // isolating splash-channel diagnostics from playback noise. Unlike the
-        // per-VC channel toggles above, this one defaults true because A/V
-        // events were always emitted before this toggle existed.
+        public bool LogRdpFps         = false;
         public bool LogAvPlayback     = true;
-
-        // Mirror every textbox-logger line to a timestamped file under
-        // LogFileDirectory. Critical for diagnosing release-build crashes
-        // on remote machines where the on-screen overlay is unreachable
-        // (the app may close before any session UI is up). Defaulted ON
-        // because the cost is negligible (a few KB/s, auto-flushed) and
-        // a captured log is the difference between "we know what crashed"
-        // and "please reproduce while I shoulder-surf".
         public bool   LogToFile        = true;
-        // Directory the per-session log file is created in. Empty string
-        // means "use the platform default" — %LocalAppData%/SoftSled/Logs
-        // on Windows. Resolved at session start; changes take effect on
-        // the NEXT session, not mid-flight.
+        public string DiagnosticsDirectory = "";
+
+        // ---- Legacy, migration-only ----------------------------------
+        // Superseded by DiagnosticsDirectory (which is a ROOT holding Logs\ and
+        // Dumps\, where these two were the leaf dirs themselves). Kept public so
+        // XmlSerializer still reads the elements out of an existing Config.xml —
+        // MigrateLegacyPaths() folds them into DiagnosticsDirectory so an
+        // upgrade doesn't silently relocate a user's chosen folder. Not
+        // surfaced in the UI and not read by anything else. Safe to delete once
+        // no config in the wild carries them.
         public string LogFileDirectory = "";
-        // Directory the advanced diagnostic dumps (splash raw bytes,
-        // fastpath payloads, audio PCM) are written under. Empty string
-        // means "use the platform default" — %LocalAppData%/SoftSled/Dumps.
-        // Changes take effect on the NEXT session start (the dump dirs
-        // are pushed into env vars at session-start time).
         public string DumpsDirectory   = "";
+
+        /// <summary>
+        /// Fold the pre-merge <see cref="LogFileDirectory"/> /
+        /// <see cref="DumpsDirectory"/> settings into the single
+        /// <see cref="DiagnosticsDirectory"/> root. In-memory only and
+        /// idempotent — deliberately NOT written back from the read path (that
+        /// would race across the many threads that call ReadConfig); the next
+        /// ordinary settings write persists it. LogFileDirectory wins when the
+        /// two disagree, since it's the one the app log used.
+        /// </summary>
+        internal void MigrateLegacyPaths() {
+            if (string.IsNullOrWhiteSpace(DiagnosticsDirectory)) {
+                string legacy = !string.IsNullOrWhiteSpace(LogFileDirectory)
+                    ? LogFileDirectory
+                    : DumpsDirectory;
+                if (!string.IsNullOrWhiteSpace(legacy)) DiagnosticsDirectory = legacy;
+            }
+            // Folded (or nothing to fold) — clear them so the next ordinary
+            // WriteConfig drops the dead elements from Config.xml.
+            LogFileDirectory = "";
+            DumpsDirectory   = "";
+        }
 
         // ---- Advanced / env-var-driven diagnostics --------------------
         //
@@ -150,7 +108,8 @@ namespace SoftSled.Components.Configuration {
         // call sites already check at session-start time. At session
         // start, ExtenderSessionControl applies these into the process-
         // scope env vars so existing consumers (RtspWireDumper.cs,
-        // SplashRawDumper.cs, WmcFastpathAudioPlayer.cs, etc.) don't
+        // SplashRawDumper.cs, WmcFastpathRawDumper.cs,
+        // WmcFastpathAudioPlayer.cs) don't
         // need to change. Path-style dumps auto-route to
         // %LocalAppData%/SoftSled/Dumps/<x>; the Debugging page surfaces
         // an "Open" button so you can find them without typing the
@@ -171,9 +130,6 @@ namespace SoftSled.Components.Configuration {
         // SOFTSLED_FASTPATH_RAW_DUMP). Useful for the GDI-mode overlay
         // diagnostics. Off by default.
         public bool EnableFastpathRawDump = false;
-        // Dump fastpath audio PCM payloads as per-slot WAV files
-        // (mirrors SOFTSLED_AUDIO_DUMP). Off by default.
-        public bool EnableAudioDump       = false;
         // Wire-level dump of every RTSP request and response on the
         // control channel (mirrors SOFTSLED_RTSP_WIRE_DUMP). Off by
         // default — the dump grows with session activity but is
@@ -183,10 +139,17 @@ namespace SoftSled.Components.Configuration {
         // (mirrors SOFTSLED_AUDIO_TRACE). Off by default — gets
         // noisy when audio is actively playing.
         public bool EnableAudioTrace      = false;
-        // Route RTSP audio through NAudio instead of the FFME path
-        // (mirrors SOFTSLED_AUDIO_VIA_NAUDIO). Diagnostic / fallback
-        // for audio-stack troubleshooting. Off by default.
-        public bool EnableAudioViaNAudio  = false;
+        // DEBUG: keep the raw RDP framebuffer on screen for the whole session.
+        // Normally the "connecting" curtain covers everything until the WMC
+        // shell reports open, and rdpDisplay is deliberately kept Hidden in RUI
+        // mode (there the splash channel IS the UI, and the host's fallback
+        // framebuffer would paint over the splash composition and the video
+        // plane). Both of those hide exactly what you need to see when a
+        // connection never completes — so this toggle suppresses the curtain
+        // and forces rdpDisplay Visible from session start regardless of render
+        // mode or shell state. Expect a broken-looking picture in RUI: that's
+        // the point. Off by default. Takes effect on the next session.
+        public bool AlwaysShowRdp         = false;
 
         // Initial desktop / session resolution requested from the RDP
         // server. Picked from the resolution overlay in the Video sub-
@@ -209,11 +172,18 @@ namespace SoftSled.Components.Configuration {
         // delays video instead (via FFME SpeedRatio nudges) to wait
         // for audio.
         //
-        // Range clamped at ±250 ms — beyond that any pipeline
-        // problem is structural rather than offsettable.
-        // Phase 1: stored only, not yet applied. The Phase 2 sync
-        // controller will consume this in its drift-correction loop.
+        // Clamped at ±500 ms in the settings page (AudioSyncOffsetClampMs)
+        // — beyond that any pipeline problem is structural rather than
+        // offsettable. Consumed by ExternalSyncMediaController as its
+        // per-media trim baseline; the live Ctrl+[ / Ctrl+] nudge adjusts
+        // the running pacer only and is deliberately NOT persisted here.
         public int AudioSyncOffsetMs = 0;
+
+        // (H264ExtraSyncOffsetMs removed 2026-07-15: the "H.264 residual" it
+        // compensated turned out to be master-clock corruption — startup/underrun
+        // silence and unhandled audio content gaps — fixed in NAudioMasterRenderer.
+        // All codecs now sync at the content offset alone. XmlSerializer ignores
+        // the stale element in existing config files.)
 
         // Video jitter-buffer depth (ms) for the libav + D3DImage player.
         // Larger values buffer more decoded video to absorb bursty RTSP
@@ -223,5 +193,80 @@ namespace SoftSled.Components.Configuration {
         // 0–4000 ms in the UI. Takes effect on the next playback.
         public int VideoJitterBufferMs = 250;
 
+        // Content-clock migration. When true, the video pacer releases each frame
+        // against the AUDIBLE CONTENT time (frameContent <= audible + trim) on the
+        // shared B57/NPT timeline, instead of the derived cross-stream OFFSET +
+        // anchor. Removes the offset re-derivation that made seeks/repositions
+        // fragile, nulls the ~60ms H.264 residual, and is resilient to
+        // pause/reposition/loss (all validated on recorded + live TV, MPEG-2 +
+        // H.264, across a stack of testing).
+        //
+        // DEFAULT true as of Stage D-1 (2026-07-27): content mode is now the
+        // shipping path. The offset rule is still present as the flag-off fallback
+        // (set this false to revert) until Stage D deletes it — at which point a
+        // minimal wire-PTS fallback is retained for any stream lacking the content
+        // clock. See Components/AudioVisual/ExternalSync/CONTENT-CLOCK-MIGRATION.md.
+        public bool UseContentReleaseMode = true;
+
+        // User-customised remote-control button → command mappings, set from
+        // the Remote settings page's "learn" flow. Each entry pins a catalog
+        // command (by its stable Key, see RemoteCommandCatalog) to a specific
+        // HID usage. An EMPTY list means "use the built-in defaults" — that's
+        // the shipped mapping, and "Reset to defaults" simply clears this list.
+        // XmlSerializer handles a List&lt;T&gt; of a public class with public
+        // fields, so this round-trips in the config file automatically.
+        public List<RemoteButtonBinding> RemoteButtonBindings = new List<RemoteButtonBinding>();
+
+        // Applications the WMC host may launch ON THIS PC via the SSLDCMD
+        // channel (the "SoftSled Apps" WMC add-in). Only entries in this list
+        // can ever be launched — the host picks by Id, never by path — so the
+        // host can't run arbitrary programs here. Managed on the Apps
+        // settings page. Empty by default.
+        public List<LaunchableApp> LaunchableApps = new List<LaunchableApp>();
+        // Show an "Apps" tile grid on SoftSled's own home screen, so the
+        // launchable apps can be started without connecting to Media Center.
+        public bool ShowAppsOnHome = true;
+
+    }
+
+    /// <summary>
+    /// One learned remote-control mapping: pins a catalog command (identified
+    /// by its stable <see cref="CommandKey"/>) to a captured HID usage. Public
+    /// with a parameterless ctor + public fields so it serialises cleanly in
+    /// the XML config.
+    /// </summary>
+    public class RemoteButtonBinding {
+        /// <summary>Stable command id — matches a RemoteCommandCatalog def Key.</summary>
+        public string CommandKey;
+        /// <summary>Captured HID usage as (reportId &lt;&lt; 16) | usage. -1 = unbound.</summary>
+        public int UsageKey;
+    }
+
+    /// <summary>
+    /// A local application the WMC host may launch through SSLDCMD
+    /// (<c>apps</c> / <c>action name=app.launch</c>). Public fields + ctor for
+    /// XmlSerializer.
+    /// </summary>
+    public class LaunchableApp {
+        /// <summary>Stable short id the host uses to pick this app (8 hex chars).</summary>
+        public string Id;
+        /// <summary>Display name shown in Media Center.</summary>
+        public string Name;
+        /// <summary>Executable, shortcut (.lnk), script, or a URL (e.g. steam://…).</summary>
+        public string Path;
+        public string Arguments = "";
+        /// <summary>Blank = the executable's folder.</summary>
+        public string WorkingDirectory = "";
+        /// <summary>Minimize SoftSled while the app runs and bring it back when
+        /// the app exits (or the remote's Green button is pressed).</summary>
+        public bool MinimizeSoftSled = true;
+        /// <summary>Show on Media Center's Start menu ribbon ("SoftSled Apps"
+        /// strip). The strip holds 5 tiles: with more apps than fit, the first
+        /// 4 favourites plus an "All apps" tile. No favourites = first apps.</summary>
+        public bool Favourite = false;
+        /// <summary>User-chosen picture for the 16:9 Start-menu / All-apps
+        /// tile (any image; centre-cropped). Blank = generated from the
+        /// program's icon.</summary>
+        public string ThumbnailPath = "";
     }
 }

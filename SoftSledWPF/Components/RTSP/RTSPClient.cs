@@ -22,13 +22,26 @@ namespace SoftSled.Components.RTSP {
 
         #region Variables #####################################################
 
-        private string UserAgent = "User-Agent: MCExtender/1.50.X.090522.00"; // Assume Xbox 360?
-        //private string UserAgent = "User-Agent: MCExtender/1.50.0.0";
+        //private string UserAgent = "User-Agent: MCExtender/1.50.X.090522.00"; // Assume Xbox 360?
+        private string UserAgent = "User-Agent: MCExtender/1.50.0.0";
         //private string UserAgent = "User-Agent: MCExtender/1.0.0.0"; // Linksys Extender (Doesn't support H.264?)
 
         private string AcceptHeader = "Accept: application/sdp";
         private string LanguageHeader = "Accept-Language: en-us, *;q=0.1";
-        private string SupportedHeader = "Supported: com.microsoft.wm.srvppair, com.microsoft.wm.sswitch, com.microsoft.wm.eosmsg, com.microsoft.wm.predstrm, com.microsoft.wm.fastcache, com.microsoft.wm.locid, com.microsoft.wm.rtp.asf, dlna.announce, dlna.rtx, dlna.rtx-dup, com.microsoft.wm.startupprofile";
+        // DIAGNOSTIC toggle — HARD-CODED (env vars don't reach a Visual-Studio /
+        // F5-launched process, so a flag in source is the reliable way to test).
+        // When true, drops com.microsoft.wm.srvppair from Supported: the one token
+        // the Xbox omits that we send (server pipe-pair = a server→client reverse
+        // channel), to test whether WMPNss waits ~3s per SETUP trying to arrange
+        // it. Confirmed NOT DRM-related: requesting wmdrm-nd + dropping WMDRMND=0
+        // changed neither the timing nor the (still-plaintext, still-working)
+        // playback. Load-bearing tokens (rtp.asf payload framing, eosmsg EOS) are
+        // kept, so playback is unaffected either way. Set back to FALSE for normal
+        // builds once the experiment is done.
+        private static readonly bool SetupTest = false;   // ← flip to test; false = normal
+        private string SupportedHeader = SetupTest
+            ? "Supported: com.microsoft.wm.sswitch, com.microsoft.wm.eosmsg, com.microsoft.wm.predstrm, com.microsoft.wm.fastcache, com.microsoft.wm.locid, com.microsoft.wm.rtp.asf, dlna.announce, dlna.rtx, dlna.rtx-dup, com.microsoft.wm.startupprofile"
+            : "Supported: com.microsoft.wm.srvppair, com.microsoft.wm.sswitch, com.microsoft.wm.eosmsg, com.microsoft.wm.predstrm, com.microsoft.wm.fastcache, com.microsoft.wm.locid, com.microsoft.wm.rtp.asf, dlna.announce, dlna.rtx, dlna.rtx-dup, com.microsoft.wm.startupprofile";
 
         Rtsp.RtspTcpTransport rtsp_socket = null;               // RTSP connection
         volatile RTSP_STATUS rtsp_socket_status = RTSP_STATUS.WaitingToConnect;
@@ -61,6 +74,19 @@ namespace SoftSled.Components.RTSP {
         System.Timers.Timer keepalive_timer = null;             // Used with RTSP keepalive
 
         List<RtspRequestSetup> setup_messages = new List<RtspRequestSetup>(); // Setup messages still to send
+
+        // Startup-latency instrumentation. Injected main app Logger + a
+        // stopwatch started when Connect() begins, so every handshake milestone
+        // (TCP connect, DESCRIBE/SETUP/PLAY sent+response, first RTP per stream)
+        // is emitted to the MAIN app log with an elapsed-ms offset. Previously
+        // the entire DESCRIBE→first-data window logged only via Debug.WriteLine
+        // and was invisible in production logs — a multi-second black box.
+        private SoftSled.Components.Diagnostics.Logger m_logger;
+        public SoftSled.Components.Diagnostics.Logger Logger { set { m_logger = value; } }
+        private readonly System.Diagnostics.Stopwatch _handshakeWall = new System.Diagnostics.Stopwatch();
+        private void LogTiming(string msg) {
+            try { m_logger?.LogInfo($"[rtsp-timing] +{_handshakeWall.ElapsedMilliseconds,5}ms  {msg}"); } catch { }
+        }
 
         Dictionary<int, WMFPayloadData> wmfPayloadDataDict = new Dictionary<int, WMFPayloadData>();
 
@@ -155,6 +181,11 @@ namespace SoftSled.Components.RTSP {
         // Initialise Variables to hold Depacketizers
         WmrptVideoDepacketizer videoDepacketizer = null;
         WmrptAudioDepacketizer audioDepacketizer = null;
+        // RTP resequencing in front of each depacketizer — absorbs the adjacent-
+        // packet reordering the wired LAN produces (which the depacketizer would
+        // otherwise mistake for loss and turn into artifacts). See RtpReorderBuffer.
+        RtpReorderBuffer videoReorder = null;
+        RtpReorderBuffer audioReorder = null;
         private bool _wmaFirstPayloadLogged;   // one-shot WMA payload dump (framing diagnostic)
 
         int rtp_count = 0; // used for statistics
@@ -181,6 +212,13 @@ namespace SoftSled.Components.RTSP {
         // on the sync-controller dispatcher thread.
         private long _firstVideoMauWirePtsRaw = -1L;
 
+        // First audio/video MAU FILE-GLOBAL CONTENT time (ms), from the B57532D6 payload
+        // extension / NPT (see EventData.ContentMs). Unlike the RTP-Info play points
+        // (ASF Send Time), these share one presentation timeline, so their difference is
+        // the true epoch-free cross-stream A/V offset (see TryGetContentAvOffsetMs).
+        private long _firstVideoContentMs = -1L;
+        private long _firstAudioContentMs = -1L;
+
         // Per-stream play-point RTP timestamps from the PLAY response's
         // RTP-Info header (-1 = not seen). Each is its OWN stream's RTP clock.
         private long _audioRtpInfoRtptime = -1L;
@@ -193,6 +231,7 @@ namespace SoftSled.Components.RTSP {
         // stale pre-seek MAU using the old RTP-Info (which left A/V out of sync
         // after a scrub).
         private long _rtpInfoGeneration;
+        private long _postLossSkips;   // video MAUs dropped awaiting a sync point
         public long RtpInfoGeneration => System.Threading.Interlocked.Read(ref _rtpInfoGeneration);
 
 
@@ -211,6 +250,17 @@ namespace SoftSled.Components.RTSP {
         public RTSPClient() {
             videoDepacketizer = new WmrptVideoDepacketizer();
             audioDepacketizer = new WmrptAudioDepacketizer();
+            // Resequence RTP before depacketizing (see the field declaration). The
+            // deliver callbacks feed the depacketizer in strict sequence order;
+            // the reorder log routes to the main log alongside [wmrpt-loss].
+            videoReorder = new RtpReorderBuffer("video",
+                (payload, len, ssrc, seq, ts, marker) =>
+                    videoDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
+                msg => { try { m_logger?.LogInfo(msg); } catch { } });
+            audioReorder = new RtpReorderBuffer("audio",
+                (payload, len, ssrc, seq, ts, marker) =>
+                    audioDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker),
+                msg => { try { m_logger?.LogInfo(msg); } catch { } });
             // Dump the WMRTP per-MAU timing fields (header ts vs Send Time vs
             // Correspondence NTP↔RTP vs Decode/Presentation/NPT) for the first
             // few MAUs to the always-on diag log, so we can see which timeline
@@ -218,6 +268,11 @@ namespace SoftSled.Components.RTSP {
             // not be the reliable presentation clock).
             videoDepacketizer.DiagLog = msg => RtcpDiagLog(msg);
             audioDepacketizer.DiagLog = msg => RtcpDiagLog(msg);
+            // Loss/corruption → MAIN log. These are the events that distinguish
+            // genuine packet loss (visible as H.264 artifacting) from a decode or
+            // CPU shortfall; without them the file log shows only the symptom.
+            videoDepacketizer.WarnLog = msg => { try { m_logger?.LogInfo($"[wmrpt-loss] {msg}"); } catch { } };
+            audioDepacketizer.WarnLog = msg => { try { m_logger?.LogInfo($"[wmrpt-loss] {msg}"); } catch { } };
             // Correspondence-offset cross-check (logged only; does NOT drive sync).
             videoDepacketizer.TimingSample = (ntpSec, hdrRaw) => FeedCorrSample(true, ntpSec, hdrRaw);
             audioDepacketizer.TimingSample = (ntpSec, hdrRaw) => FeedCorrSample(false, ntpSec, hdrRaw);
@@ -231,6 +286,13 @@ namespace SoftSled.Components.RTSP {
                 // missing reference.
                 if (eventData.PostLoss && !eventData.SyncPoint) {
                     Trace.WriteLine($"Skipping post-loss non-keyframe MAU (len={eventData.data.Length})");
+                    // Also surface in the main log: each skip is one frame the
+                    // decoder never sees, i.e. a direct cause of visible
+                    // artifacting until the next sync point.
+                    long n = System.Threading.Interlocked.Increment(ref _postLossSkips);
+                    if (n <= 200 || (n % 100) == 0)
+                        try { m_logger?.LogInfo($"[wmrpt-loss] video: skipped post-loss non-keyframe MAU " +
+                                                $"(len={eventData.data.Length}) [totalSkips={n}]"); } catch { }
                     return;
                 }
 
@@ -253,13 +315,9 @@ namespace SoftSled.Components.RTSP {
                 if (System.Threading.Interlocked.CompareExchange(ref _firstVideoMauWirePtsRaw, unchecked((long)(uint)eventData.timestamp), -1L) == -1L) {
                     Debug.WriteLine($"[ext-sync-anchor] first video MAU rtpTs={eventData.timestamp}");
                 }
-
-                // Diagnostic tap for the Video FPS Lab — forwards the video
-                // elementary stream to a libav+D3DImage benchmark consumer when
-                // one is attached. Cheap no-op (one null check) otherwise, so it
-                // stays out of the way in normal sessions.
-                if (AudioVisual.VideoFpsLab.LiveVideoTap.HasSubscribers) {
-                    AudioVisual.VideoFpsLab.LiveVideoTap.Publish(eventData.data, eventData.timestamp, _wireVideoCodec);
+                if (eventData.ContentMs >= 0
+                    && System.Threading.Interlocked.CompareExchange(ref _firstVideoContentMs, eventData.ContentMs, -1L) == -1L) {
+                    Debug.WriteLine($"[ext-sync-anchor] first video MAU contentMs={eventData.ContentMs}");
                 }
 
                 // External-video consumer (the libav + D3DImage player).
@@ -276,7 +334,7 @@ namespace SoftSled.Components.RTSP {
                         }
                     }
                     try {
-                        _externalVideoMauArrived(eventData.data, eventData.timestamp);
+                        _externalVideoMauArrived(eventData.data, eventData.timestamp, eventData.ContentMs);
                     } catch (Exception ex) {
                         Debug.WriteLine($"[ext-video] mauArrived threw: {ex.Message}");
                     }
@@ -299,6 +357,10 @@ namespace SoftSled.Components.RTSP {
                 // videoDepacketizer.NalUnitReady above.
                 MonitorPts(isAudio: true, rtpTs: eventData.timestamp);
                 ArmDecoderOpenStopwatch();
+                if (eventData.ContentMs >= 0
+                    && System.Threading.Interlocked.CompareExchange(ref _firstAudioContentMs, eventData.ContentMs, -1L) == -1L) {
+                    Debug.WriteLine($"[ext-sync-anchor] first audio MAU contentMs={eventData.ContentMs}");
+                }
 
                 // External-audio consumer (Phase 2/3 of the FFME-bypass).
                 // When ExternalSyncMediaController is attached it owns
@@ -322,7 +384,7 @@ namespace SoftSled.Components.RTSP {
                         }
                     }
                     try {
-                        _externalAudioMauArrived(eventData.data, eventData.timestamp);
+                        _externalAudioMauArrived(eventData.data, eventData.timestamp, eventData.ContentMs);
                     } catch (Exception ex) {
                         Debug.WriteLine($"[ext-audio] mauArrived threw: {ex.Message}");
                     }
@@ -353,8 +415,41 @@ namespace SoftSled.Components.RTSP {
         /// since RTP-Info arrives with the PLAY response before any data).
         /// Logs all inputs to the always-on RTCP debug file.
         /// </summary>
-        public bool TryGetRtpInfoAvOffsetMs(uint firstAudioRtp, uint firstVideoRtp, out long offsetMs) {
+        /// <summary>Cross-stream A/V offset (ms) from the B57532D6 / NPT file-global CONTENT
+        /// clock: (audioFirstContent − videoFirstContent). Both are on the SHARED presentation
+        /// timeline (ASF Presentation Time, not the per-stream Send-Time RTP epoch), so this is
+        /// the true, epoch-free offset — no RTP-Info play points, no per-session drift. Sign
+        /// matches TryGetRtpInfoAvOffsetMs (negative ⇒ hold video later). Available once the
+        /// first MAU of each stream carrying a content extension/NPT has arrived; false until
+        /// then (or if the server doesn't populate the content clock).</summary>
+        public bool TryGetContentAvOffsetMs(out long offsetMs) => TryGetContentAvOffsetMs(out offsetMs, out _, out _);
+
+        /// <summary>As above, also returning the raw first-MAU content positions (ms) so the
+        /// controller can log them — to spot a file whose audio/video content clocks are NOT
+        /// on a shared epoch (which would make the difference meaningless).</summary>
+        public bool TryGetContentAvOffsetMs(out long offsetMs, out long audioContentMs, out long videoContentMs) {
             offsetMs = 0;
+            audioContentMs = System.Threading.Interlocked.Read(ref _firstAudioContentMs);
+            videoContentMs = System.Threading.Interlocked.Read(ref _firstVideoContentMs);
+            if (audioContentMs < 0 || videoContentMs < 0) return false;
+            offsetMs = audioContentMs - videoContentMs;
+            return true;
+        }
+
+        public bool TryGetRtpInfoAvOffsetMs(uint firstAudioRtp, uint firstVideoRtp, out long offsetMs)
+            => TryGetRtpInfoAvOffsetMs(firstAudioRtp, firstVideoRtp, out offsetMs, out _);
+
+        /// <summary>As above, but also returns <paramref name="videoPadMs"/> =
+        /// (video play-point − first video MAU), i.e. how far the first delivered
+        /// video frame sits PAST the RTP-Info play point (the first-I-frame lead-in
+        /// gap). For H.264 the correct hold is ~2× this pad, so the controller adds
+        /// a second vPad as the codec trim — empirically the RTP-Info play-point
+        /// method counts the video lead-in once when WMPNss needs it twice (see
+        /// ExternalSyncMediaController.UpdateSyncOffset). Diagnostic-derived; no
+        /// per-file trim required.</summary>
+        public bool TryGetRtpInfoAvOffsetMs(uint firstAudioRtp, uint firstVideoRtp, out long offsetMs, out long videoPadMs) {
+            offsetMs = 0;
+            videoPadMs = 0;
             long aInfo = System.Threading.Interlocked.Read(ref _audioRtpInfoRtptime);
             long vInfo = System.Threading.Interlocked.Read(ref _videoRtpInfoRtptime);
             if (aInfo < 0 || vInfo < 0) return false;
@@ -366,12 +461,12 @@ namespace SoftSled.Components.RTSP {
             long vPadMs = vPadTicks * 1000L / vClk;
             long aPadMs = aPadTicks * 1000L / aClk;
             offsetMs = vPadMs - aPadMs;
+            videoPadMs = vPadMs;
             RtcpDiagLog($"rtpinfo-offset vInfo={vInfo} V0={firstVideoRtp} vPad={vPadMs}ms " +
                         $"aInfo={aInfo} A0={firstAudioRtp} aPad={aPadMs}ms vClk={vClk} aClk={aClk} " +
                         $"→ offset={offsetMs}ms");
             return true;
         }
-
 
         #region External Audio Consumer #######################################
 
@@ -383,7 +478,11 @@ namespace SoftSled.Components.RTSP {
         // packet (the codec is known from SDP at that point);
         // _externalAudioMauArrived fires for each MAU.
         private Action<SoftSled.Components.AudioVisual.ExternalSync.ExternalAudioFormat> _externalAudioCodecCommit;
-        private Action<byte[], uint> _externalAudioMauArrived;
+        // (data, rtpTs, contentMs) — contentMs is the B57/NPT file-global content
+        // presentation time of the MAU in ms, or -1 when the wire carries none.
+        // Passed per-MAU so the consumer can pair a content value with the exact
+        // MAU (and hence the exact wire timestamp) it belongs to.
+        private Action<byte[], uint, long> _externalAudioMauArrived;
         private bool _externalAudioCodecFired;
 
         /// <summary>
@@ -397,7 +496,7 @@ namespace SoftSled.Components.RTSP {
         /// </summary>
         public void SetExternalAudioConsumer(
             Action<SoftSled.Components.AudioVisual.ExternalSync.ExternalAudioFormat> codecCommit,
-            Action<byte[], uint> mauArrived) {
+            Action<byte[], uint, long> mauArrived) {
             _externalAudioCodecCommit = codecCommit;
             _externalAudioMauArrived = mauArrived;
             _externalAudioCodecFired = false;   // re-arm for a new consumer
@@ -415,7 +514,8 @@ namespace SoftSled.Components.RTSP {
         // present via D3DImage. codecCommit fires once on the first MAU with
         // the committed wire codec string; mauArrived fires per MAU.
         private Action<string> _externalVideoCodecCommit;
-        private Action<byte[], uint> _externalVideoMauArrived;
+        // (data, rtpTs, contentMs) — see the audio counterpart above.
+        private Action<byte[], uint, long> _externalVideoMauArrived;
         private bool _externalVideoCodecFired;
 
         /// <summary>
@@ -427,7 +527,7 @@ namespace SoftSled.Components.RTSP {
         /// </summary>
         public void SetExternalVideoConsumer(
             Action<string> codecCommit,
-            Action<byte[], uint> mauArrived) {
+            Action<byte[], uint, long> mauArrived) {
             _externalVideoCodecCommit = codecCommit;
             _externalVideoMauArrived = mauArrived;
             _externalVideoCodecFired = false;   // re-arm for a new consumer
@@ -570,14 +670,23 @@ namespace SoftSled.Components.RTSP {
 
             Rtsp.RtspUtils.RegisterUri();
 
+            // Anchor the startup-latency clock at the very start of Connect so
+            // the TCP connect + DESCRIBE round-trip are included in the timeline.
+            _handshakeWall.Restart();
+            LogTiming("Connect() — opening RTSP socket");
+
             System.Diagnostics.Debug.WriteLine("Connecting to " + url);
             this.url = url;
+            // Per-play diagnostic tag (timestamp + mediaid) — every RTSP diag file
+            // for this play is named with it, so plays don't overwrite each other
+            // and each log links back to its PLAY request. Set before any dumper opens.
+            _diagTag = BuildDiagTag(url);
 
             Uri uri = new Uri(this.url);
             hostname = uri.Host;
             port = uri.Port;
 
-            // We can ask the RTSP server for Video, Audio or both. If we don't want audio we don't need to SETUP the audio channal or receive it
+            // We can ask the RTSP server for Video, Audio or both.
             client_wants_video = false;
             client_wants_audio = false;
             if (media_request == MEDIA_REQUEST.VIDEO_ONLY || media_request == MEDIA_REQUEST.VIDEO_AND_AUDIO) client_wants_video = true;
@@ -600,12 +709,13 @@ namespace SoftSled.Components.RTSP {
             }
 
             rtsp_socket_status = RTSP_STATUS.Connected;
+            LogTiming("TCP connected");
 
             // Phase-0 wire dump: when SOFTSLED_RTSP_WIRE_DUMP=1 every byte
             // read/written on this socket is teed into %TEMP%\softsled-rtsp-wire.log
             // so we can extract the DESCRIBE response and decide between SDP
             // pgmpu and in-band ASF header strategies. No-op when env var is unset.
-            Rtsp.IRtspTransport listenerTransport = SoftSled.Components.Diagnostics.RtspWireDumper.MaybeWrap(rtsp_socket, null);
+            Rtsp.IRtspTransport listenerTransport = SoftSled.Components.Diagnostics.RtspWireDumper.MaybeWrap(rtsp_socket, null, _diagTag);
 
             // Connect a RTSP Listener to the RTSP Socket (or other Stream) to send RTSP messages and listen for RTSP replies
             rtsp_client = new Rtsp.RtspListener(listenerTransport);
@@ -621,16 +731,16 @@ namespace SoftSled.Components.RTSP {
             // If the RTP transport is MULTICAST, we have to wait for the SETUP message to get the Multicast Address from the RTSP server
             this.rtp_transport = rtp_transport;
             if (rtp_transport == RTP_TRANSPORT.UDP) {
-                video_udp_pair = new Rtsp.UDPSocket(50000, 51000); // give a range of 500 pairs (1000 addresses) to try incase some address are in use
+                video_udp_pair = new Rtsp.UDPSocket(49000, 49999); // give a range of 500 pairs (1000 addresses) to try incase some address are in use
                 // Phase-0c UDP RTP tap: parses RTP header per packet and dumps
                 // first 128B of payload to %TEMP%\softsled-rtp-wire.log when
                 // SOFTSLED_RTSP_WIRE_DUMP=1. Capped at 200 packets/label so a
                 // long playback doesn't fill disk.
-                SoftSled.Components.Diagnostics.RtspWireDumper.AttachUdpTap(video_udp_pair, "video", null);
+                SoftSled.Components.Diagnostics.RtspWireDumper.AttachUdpTap(video_udp_pair, "video", null, _diagTag);
                 video_udp_pair.DataReceived += Rtp_VideoDataReceived;
                 video_udp_pair.Start(); // start listening for data on the UDP ports
-                audio_udp_pair = new Rtsp.UDPSocket(50000, 51000); // give a range of 500 pairs (1000 addresses) to try incase some address are in use
-                SoftSled.Components.Diagnostics.RtspWireDumper.AttachUdpTap(audio_udp_pair, "audio", null);
+                audio_udp_pair = new Rtsp.UDPSocket(4900, 4999); // give a range of 500 pairs (1000 addresses) to try incase some address are in use
+                SoftSled.Components.Diagnostics.RtspWireDumper.AttachUdpTap(audio_udp_pair, "audio", null, _diagTag);
                 audio_udp_pair.DataReceived += Rtp_AudioDataReceived;
                 audio_udp_pair.Start(); // start listening for data on the UDP ports
             }
@@ -649,6 +759,7 @@ namespace SoftSled.Components.RTSP {
             describe_message.AddHeader(SupportedHeader);
             describe_message.AddHeader(UserAgent);
             rtsp_client.SendMessage(describe_message);
+            LogTiming("DESCRIBE sent");
         }
 
         public void Pause() {
@@ -817,16 +928,16 @@ namespace SoftSled.Components.RTSP {
                         System.Globalization.CultureInfo.InvariantCulture) + "-");
             }
 
-            // Scale: / Speed: — only when rate ≠ 1.0. Captured McxDMS
-            // responses always show Scale and Speed echoed when requested.
-            // Some servers prefer Scale, some Speed; sending both is the
-            // recommended belt-and-braces approach (RFC 7826 §18.46/§18.50).
-            if (System.Math.Abs(rate - 1.0) > 0.0001) {
-                string rateStr = rate.ToString("0.###",
-                    System.Globalization.CultureInfo.InvariantCulture);
-                play_message.AddHeader("Scale: " + rateStr);
-                play_message.AddHeader("Speed: " + rateStr);
-            }
+            // Scale: ALWAYS sent — including at 1.0 ("Scale: 1.000"). The
+            // reference Xbox 360 extender puts Scale on EVERY PLAY (initial,
+            // resume, rate change); omitting it on a no-Range resume is what made
+            // WMPNss leap ~30s ahead instead of resuming at the pause point. The
+            // Xbox request carries Scale only (no Speed — the server echoes Speed
+            // in its response regardless), formatted with 3 decimals, e.g.
+            // "Scale: 1.000" / "Scale: 3.000" / "Scale: 100.000".
+            string rateStr = rate.ToString("0.000",
+                System.Globalization.CultureInfo.InvariantCulture);
+            play_message.AddHeader("Scale: " + rateStr);
 
             // First-sample-after-seek arm: clear the per-stream "first
             // PTS captured" flags so the UNRECOVERABLE_SKEW first-sample
@@ -858,6 +969,7 @@ namespace SoftSled.Components.RTSP {
             }
 
             rtsp_client.SendMessage(play_message);
+            LogTiming($"PLAY sent (startMs={startMs} rate={rate:0.###})");
         }
 
         /// <summary>
@@ -1140,6 +1252,8 @@ namespace SoftSled.Components.RTSP {
             _audioClockHz = 0;
             _videoClockHz = 0;
             System.Threading.Interlocked.Exchange(ref _firstVideoMauWirePtsRaw, -1L);
+            System.Threading.Interlocked.Exchange(ref _firstVideoContentMs, -1L);
+            System.Threading.Interlocked.Exchange(ref _firstAudioContentMs, -1L);
             System.Threading.Interlocked.Exchange(ref _audioRtpInfoRtptime, -1L);
             System.Threading.Interlocked.Exchange(ref _videoRtpInfoRtptime, -1L);
             _pipelinesCommitted = false;
@@ -1226,6 +1340,18 @@ namespace SoftSled.Components.RTSP {
         /// cross-stream A/V offset in ms. Logged-cross-check value promoted to a
         /// live driver: the controller slews the pacer to it.</summary>
         public event Action<long> CorrespondenceOffsetReady;
+
+        /// <summary>Latest Correspondence-derived cross-stream offset estimate (ms),
+        /// if the steady-state fit has produced one this media. Read-only diagnostic
+        /// accessor so the controller can log it as a candidate alongside RTP-Info
+        /// and the direct diff. Returns false until an estimate exists.</summary>
+        public bool TryGetCorrespondenceOffsetMs(out long offsetMs) {
+            lock (_corrLock) {
+                if (double.IsNaN(_corrLastEstimate)) { offsetMs = 0; return false; }
+                offsetMs = (long)Math.Round(_corrLastEstimate);
+                return true;
+            }
+        }
 
         /// <summary>Clear the Correspondence-offset estimator's accumulated fit.
         /// Called on seek: the seek changes both streams' timeline, so pre-seek
@@ -1337,24 +1463,28 @@ namespace SoftSled.Components.RTSP {
             // value in outbound BFR packets ramps linearly 0 → TD over
             // BfrRampDurationMs wall-clock, then holds at TD.
             _bfrRampStopwatch.Restart();
-            RtcpDiagLog($"timer-start due=250ms period=1000ms " +
+            RtcpDiagLog($"timer-start due=100ms period=100ms (~10Hz Xbox-emulated) " +
                         $"audio_rtcp={_audioServerRtcpPort} video_rtcp={_videoServerRtcpPort} " +
                         $"audio_bfr={_audioBfrEnabled} video_bfr={_videoBfrEnabled} " +
                         $"audio_ssrc=0x{_audioServerDataSsrc:X8} video_ssrc=0x{_videoServerDataSsrc:X8} " +
                         $"host={hostname} " +
                         $"bfr_ramp={BfrRampDurationMs}ms→TD={BfrTdMs}ms");
-            // Cadence: every ~470 ms to match Xbox's observed BFR rate (~2 Hz).
-            // Sending too slowly may keep server in conservative-pacing mode;
-            // sending too fast risks RTCP-bandwidth violations (RFC 3550 §6.2)
-            // but at 100B/packet * 2 Hz * 2 streams = 400 B/s we're well below
-            // any sensible threshold.
+            // Cadence: every ~100 ms (~10 Hz) to EMULATE THE XBOX 360, whose
+            // captures show it sends BFR pairs ~10×/sec (≈103 ms). Our prior
+            // ~2 Hz gave the server only two buffer-fill samples/sec — too coarse
+            // for it to rate-adapt video tightly, so video settled ~90% and the
+            // jitter buffer slowly drained to starvation. A 10 Hz honest-W3 loop
+            // is the tight feedback the server pace-adapts against (matching the
+            // reference client). Bandwidth: ~100 B/packet × 10 Hz × 2 streams =
+            // ~2 KB/s — negligible vs the multi-Mbps media, well within RFC 3550
+            // §6.2 RTCP bandwidth.
             _rtcpTimer = new System.Threading.Timer(_ => {
                 try { SendRtcpReceiverReport(); } catch (Exception ex) {
                     Debug.WriteLine($"[rtcp] tick exception: {ex.Message}");
                     RtcpDiagLog($"tick-exception: {ex.Message}");
                 }
-            }, null, dueTime: 200, period: 470);
-            Debug.WriteLine("[rtcp] receiver-report timer started (~2 Hz)");
+            }, null, dueTime: 100, period: 100);
+            Debug.WriteLine("[rtcp] receiver-report timer started (~10 Hz, Xbox-emulated cadence)");
         }
 
         private void SendRtcpReceiverReport() {
@@ -1751,9 +1881,22 @@ namespace SoftSled.Components.RTSP {
                     RtcpDiagLog($"rtp-info UNKNOWN-URL entry='{trimmed}'");
                 }
             }
-            // New RTP-Info parsed (initial or post-seek) → bump generation so
-            // the controller knows the post-seek play-point timestamps are now
-            // available and it can safely re-anchor.
+            // New RTP-Info parsed (initial or post-seek) → the first-MAU CONTENT
+            // anchors belong to the PREVIOUS position, so reset them for re-latch
+            // on the new position's first MAUs. Without this they stayed latched
+            // from the initial play (only Stop() cleared them) and every post-seek
+            // offset recompute reused the initial position's content offset.
+            // Safe ordering: RTP is interleaved on the same TCP stream, so any
+            // stale pre-seek MAU arrives BEFORE this response parse and cannot
+            // re-latch after the reset.
+            System.Threading.Interlocked.Exchange(ref _firstAudioContentMs, -1L);
+            System.Threading.Interlocked.Exchange(ref _firstVideoContentMs, -1L);
+            // Drop any pre-seek packets held in the reorder buffers so the new
+            // position starts clean (thread-safe: honoured on the UDP thread).
+            try { videoReorder?.RequestReset(); } catch { }
+            try { audioReorder?.RequestReset(); } catch { }
+            // Bump generation so the controller knows the post-seek play-point
+            // timestamps are now available and it can safely re-anchor.
             System.Threading.Interlocked.Increment(ref _rtpInfoGeneration);
         }
 
@@ -1887,6 +2030,7 @@ namespace SoftSled.Components.RTSP {
             RtspData data_received = e.Message as RtspData;
             try {
                 if (System.Threading.Interlocked.Exchange(ref _vidRecvLoggedOnce, 1) == 0) {
+                    LogTiming("FIRST video RTP datagram");
                     int pt = e.Message.Data.Length > 1 ? (e.Message.Data[1] & 0x7F) : -1;
                     CommitDiagLog($"Rtp_VideoDataReceived: FIRST chan={data_received.Channel} pt={pt} " +
                                   $"video_data_channel={video_data_channel} video_rtcp_channel={video_rtcp_channel} " +
@@ -1916,6 +2060,7 @@ namespace SoftSled.Components.RTSP {
             RtspData data_received = e.Message as RtspData;
             try {
                 if (System.Threading.Interlocked.Exchange(ref _audRecvLoggedOnce, 1) == 0) {
+                    LogTiming("FIRST audio RTP datagram");
                     int pt = e.Message.Data.Length > 1 ? (e.Message.Data[1] & 0x7F) : -1;
                     CommitDiagLog($"Rtp_AudioDataReceived: FIRST chan={data_received.Channel} pt={pt} " +
                                   $"audio_data_channel={audio_data_channel} audio_rtcp_channel={audio_rtcp_channel} " +
@@ -2100,7 +2245,7 @@ namespace SoftSled.Components.RTSP {
                 UpdateRtcpSeqTracking(isAudio: false, (ushort)rtp_sequence_number);
                 // Marker bit propagated for cross-checking F-field fragmentation completion
                 // (WMRTP spec line 643).
-                videoDepacketizer.ProcessWmrptPayload(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
                 return;
             }
 
@@ -2110,7 +2255,7 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioDepacketizer.ProcessWmrptPayload(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
                 return;
             }
 
@@ -2130,7 +2275,7 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioDepacketizer.ProcessWmrptPayload(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
                 return;
             }
 
@@ -2144,7 +2289,7 @@ namespace SoftSled.Components.RTSP {
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: false, (ushort)rtp_sequence_number);
-                videoDepacketizer.ProcessWmrptPayload(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                videoReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
                 return;
             }
 
@@ -2182,7 +2327,9 @@ namespace SoftSled.Components.RTSP {
                             Debug.WriteLine($"[ext-audio] codecCommit threw: {ex.Message}");
                         }
                     }
-                    try { _externalAudioMauArrived(frame, rtp_timestamp); } catch (Exception ex) {
+                    // RFC 2250 MPA framing carries no WMRTP payload extensions,
+                    // so there is no content clock on this path (-1).
+                    try { _externalAudioMauArrived(frame, rtp_timestamp, -1L); } catch (Exception ex) {
                         Debug.WriteLine($"[ext-audio] mauArrived threw: {ex.Message}");
                     }
                     return;
@@ -2216,7 +2363,7 @@ namespace SoftSled.Components.RTSP {
                                 $"firstBytes={BitConverter.ToString(rtp_payload, 0, Math.Min(24, rtp_payload_len))}");
                 }
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
-                audioDepacketizer.ProcessWmrptPayload(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1);
                 return;
             }
 
@@ -2407,6 +2554,7 @@ namespace SoftSled.Components.RTSP {
                     Debug.WriteLine("Got Error in DESCRIBE Reply " + message.ReturnCode + " " + message.ReturnMessage);
                     return;
                 }
+                LogTiming("DESCRIBE response received");
 
                 // If Keepalive Timer hasn't been configured
                 if (keepalive_timer == null) {
@@ -2707,6 +2855,7 @@ namespace SoftSled.Components.RTSP {
                 // Send the FIRST SETUP message and remove it from the list of Setup Messages
                 rtsp_client.SendMessage(setup_messages[0]);
                 setup_messages.RemoveAt(0);
+                LogTiming($"SETUP sent (first; {setup_messages.Count} more queued)");
             }
 
 
@@ -2720,6 +2869,7 @@ namespace SoftSled.Components.RTSP {
                     Debug.WriteLine("Got Error in SETUP Reply " + message.ReturnCode + " " + message.ReturnMessage);
                     return;
                 }
+                LogTiming("SETUP response received");
 
                 Debug.WriteLine("Got reply from Setup. Session is " + message.Session);
 
@@ -2850,6 +3000,7 @@ namespace SoftSled.Components.RTSP {
                     next_setup.AddHeader(SupportedHeader);
                     next_setup.AddHeader(UserAgent);
                     rtsp_client.SendMessage(next_setup);
+                    LogTiming($"SETUP sent (next; {setup_messages.Count - 1} more queued)");
 
                     setup_messages.RemoveAt(0);
                 } else {
@@ -2872,6 +3023,7 @@ namespace SoftSled.Components.RTSP {
                     Debug.WriteLine("Got Error in PLAY Reply " + message.ReturnCode + " " + message.ReturnMessage);
                     return;
                 }
+                LogTiming("PLAY response received — server should now start RTP");
 
                 // RTP-Info gives per-stream (seq, rtptime) for the first
                 // packet the server will send on each track. The rtptime
@@ -3090,21 +3242,17 @@ namespace SoftSled.Components.RTSP {
 
         #region Utility #######################################################
 
-        // Resolve the directory for RTSP diagnostic logs: an "rtsp" subfolder
-        // under the configured main log directory (SoftSledConfig.LogFileDirectory,
-        // default %LocalAppData%/SoftSled/Logs) so they sit alongside the
-        // session logs instead of in %TEMP%. Falls back to %TEMP% if config
-        // resolution or directory creation fails, so diagnostics are never lost.
+        // Resolve the directory for the per-play RTSP diagnostic logs: the same
+        // <DiagnosticsRoot>\Dumps\rtsp folder the RTSP wire dump writes to, so
+        // every RTSP artefact for a play sits together. (Before the folder
+        // settings were merged this read a different config field than the wire
+        // dumper, so the two could land in two separate "rtsp" folders.) Falls
+        // back to %TEMP% if config resolution or directory creation fails, so
+        // diagnostics are never lost.
         private static string ResolveRtspDiagDir() {
             try {
-                string dir = null;
-                try { dir = SoftSled.Components.Configuration.SoftSledConfigManager.ReadConfig()?.LogFileDirectory; } catch { }
-                if (string.IsNullOrWhiteSpace(dir)) {
-                    dir = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "SoftSled", "Logs");
-                }
-                dir = System.IO.Path.Combine(dir, "rtsp");
+                string dir = System.IO.Path.Combine(
+                    SoftSled.Components.Configuration.DiagnosticsPaths.DumpsRoot(), "rtsp");
                 System.IO.Directory.CreateDirectory(dir);
                 return dir;
             } catch {
@@ -3112,9 +3260,35 @@ namespace SoftSled.Components.RTSP {
             }
         }
 
+        // Per-play diagnostic tag (timestamp + mediaid) set in Connect(). All the
+        // RTSP diag files for one play are named with it so successive plays don't
+        // overwrite each other and each file links back to its PLAY request.
+        private string _diagTag;
+
+        /// <summary>Build the per-play tag: "yyyyMMdd-HHmmss" plus the first 8 hex
+        /// chars of the request's mediaid (if present), e.g. 20260715-104530-f9b58a22.</summary>
+        private static string BuildDiagTag(string url) {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            try {
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    url ?? "", "mediaid=([0-9A-Fa-f]{8})",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success) return stamp + "-" + m.Groups[1].Value;
+            } catch { }
+            return stamp;
+        }
+
+        /// <summary>Insert <see cref="_diagTag"/> before the extension of a diag file name.</summary>
+        private string TagFileName(string baseName) {
+            if (string.IsNullOrEmpty(_diagTag)) return baseName;
+            int dot = baseName.LastIndexOf('.');
+            return dot < 0 ? baseName + "-" + _diagTag
+                           : baseName.Substring(0, dot) + "-" + _diagTag + baseName.Substring(dot);
+        }
+
         // Diagnostic log for the wire-commit / FinalizePipelineSetup /
         // TrySetupMpegPsPipeline chain — written unconditionally to
-        // <configured-log-dir>/rtsp/softsled-commit-debug.log. Helps diagnose
+        // <configured-log-dir>/rtsp/softsled-commit-debug-<tag>.log. Helps diagnose
         // "RTP arriving but pipeline never commits" bugs by tracing exactly
         // which branch the pipeline-setup state machine takes.
         private System.IO.StreamWriter _commitDiagLog;
@@ -3123,14 +3297,14 @@ namespace SoftSled.Components.RTSP {
                 if (_commitDiagLog == null) {
                     string path = System.IO.Path.Combine(
                         ResolveRtspDiagDir(),
-                        "softsled-commit-debug.log");
+                        TagFileName("softsled-commit-debug.log"));
                     _commitDiagLog = new System.IO.StreamWriter(
                         new System.IO.FileStream(path,
                             System.IO.FileMode.Create,
                             System.IO.FileAccess.Write,
                             System.IO.FileShare.Read),
                         System.Text.Encoding.ASCII) { AutoFlush = true };
-                    _commitDiagLog.WriteLine($"# commit-debug, started {DateTime.Now:HH:mm:ss.fff}");
+                    _commitDiagLog.WriteLine($"# commit-debug, started {DateTime.Now:HH:mm:ss.fff}  url={url}");
                 }
                 _commitDiagLog.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
             } catch { /* never break the wire path because diag fails */ }
@@ -3144,14 +3318,14 @@ namespace SoftSled.Components.RTSP {
             if (_rtcpDiagLog != null) return;
             try {
                 string path = System.IO.Path.Combine(ResolveRtspDiagDir(),
-                                                     "softsled-rtcp-debug.log");
+                                                     TagFileName("softsled-rtcp-debug.log"));
                 _rtcpDiagLog = new System.IO.StreamWriter(
                     new System.IO.FileStream(path, System.IO.FileMode.Create,
                                              System.IO.FileAccess.Write,
                                              System.IO.FileShare.Read),
                     System.Text.Encoding.ASCII);
                 _rtcpDiagLog.AutoFlush = true;
-                _rtcpDiagLog.WriteLine($"# RTCP send-loop diagnostic, started {DateTime.Now:HH:mm:ss.fff}");
+                _rtcpDiagLog.WriteLine($"# RTCP send-loop diagnostic, started {DateTime.Now:HH:mm:ss.fff}  url={url}");
                 _rtcpDiagLog.WriteLine($"# columns: timestamp tick event details");
             } catch (Exception ex) {
                 Debug.WriteLine($"[rtcp-diag] log open failed: {ex.Message}");

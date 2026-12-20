@@ -59,7 +59,14 @@ namespace Rtsp
 
                 if (ok)
                 {
-                    data_socket.Client.ReceiveBufferSize = 100 * 1024;
+                    // 4 MB kernel receive buffer (was 100 KB ≈ only ~40 ms at
+                    // 20 Mbps HD). The RTP read loop drains the socket then runs
+                    // the depacketizer synchronously before the next Receive, so
+                    // any stall on that thread — a GC pause, a scheduling hiccup —
+                    // must be absorbed here or the kernel drops packets (seen as
+                    // RTP sequence gaps indistinguishable from source loss). 4 MB
+                    // gives ~1.6 s of headroom.
+                    data_socket.Client.ReceiveBufferSize = 4 * 1024 * 1024;
                     data_socket.Client.SendBufferSize = 65535; // default is 8192. Make it as large as possible for large RTP packets which are not fragmented
 
                     control_socket.Client.DontFragment = false;
@@ -135,6 +142,15 @@ namespace Rtsp
 
             data_read_thread = new Thread(() => DoWorkerJob(data_socket, data_port));
             data_read_thread.Name = "DataPort " + data_port;
+            // AboveNormal so this latency-critical socket-drain thread is not
+            // starved by the video decoder's slice-threaded workers (up to 8 cores
+            // at Normal priority). On a CPU-bound laptop a post-loss decode-recovery
+            // burst at high bitrate saturated every core, the receive thread stalled,
+            // and the (kernel) UDP buffer overflowed — dropping a contiguous run of
+            // packets (seen: 296-packet gaps in log 20260727-213500), which itself
+            // caused more post-loss stalls: a self-amplifying loss cascade. This
+            // thread does little CPU work; it just must keep the socket drained.
+            data_read_thread.Priority = ThreadPriority.AboveNormal;
             data_read_thread.Start();
 
             control_read_thread = new Thread(() => DoWorkerJob(control_socket, control_port));

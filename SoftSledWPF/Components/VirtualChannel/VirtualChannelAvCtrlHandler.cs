@@ -70,6 +70,30 @@ namespace SoftSled.Components.VirtualChannel {
         }
         private SoftSled.Components.AudioVisual.IMediaController _mediaController;
 
+        /// <summary>
+        /// Tear down any live RTSP media session right now — halt playback,
+        /// detach the decode pipeline, and Stop the RTSP client (which sends
+        /// RTSP TEARDOWN so the media server stops streaming). Normally this is
+        /// driven by WMC's avctrl CloseMedia / Stop, but those never arrive when
+        /// the user leaves the session locally (ESC) or closes the SoftSled
+        /// window — the RDP channel is already gone. <see cref="ExtenderSessionControl.Stop"/>
+        /// calls this BEFORE tearing down the RDP transport (whose native
+        /// dispose can block), so media audio stops immediately instead of
+        /// playing on in the background. Mirrors the CloseMedia teardown;
+        /// idempotent (a second call finds rtspClient already null and no-ops).
+        /// </summary>
+        public void ShutdownMedia() {
+            RTSPClient client = rtspClient;
+            rtspClient = null;
+            if (client == null) return;
+            m_logger?.LogInfo("AVCTRL: ShutdownMedia — stopping RTSP media session (local session end)");
+            try { _mediaController?.HaltPlaybackNow(); } catch { }
+            try { _mediaController?.AttachRtspClient(null); } catch { }
+            try { client.Stop(); } catch (Exception ex) {
+                m_logger?.LogError($"AVCTRL: ShutdownMedia rtsp stop threw: {ex.Message}");
+            }
+        }
+
         private void OnControllerBufferingEnded() {
             m_logger?.LogInfo("AVCTRL: BufferingEnded → emitting BUFFERING_STOP");
             OnMediaEvent(MediaEvent.BUFFERING_STOP, /*errorCode:*/ 0);
@@ -378,6 +402,10 @@ namespace SoftSled.Components.VirtualChannel {
 
                         // Create RTSP Client
                         rtspClient = new RTSPClient();
+                        // Feed the main app logger so the RTSP handshake timeline
+                        // (DESCRIBE/SETUP/PLAY sent+response, first RTP) lands in
+                        // the app log for startup-latency diagnosis.
+                        rtspClient.Logger = m_logger;
 
                         // Bind the new RTSP session to the controller so
                         // SeekAsync / SetRateAsync / SetAvailableBandwidth
@@ -429,19 +457,28 @@ namespace SoftSled.Components.VirtualChannel {
                         // second cycle.
                         _firstStartSeen = false;
 
-                        // Detach the live RTSP session from the controller
-                        // BEFORE stopping it, so any final RTSP exceptions
-                        // raised by Stop() don't propagate as
-                        // RTSP_DISCONNECT (we're closing on purpose).
-                        try { _mediaController?.AttachRtspClient(null); } catch (Exception ex) {
-                            m_logger?.LogError($"AVCTRL: AttachRtspClient(close) threw: {ex.Message}");
+                        // Cease playback IMMEDIATELY — stop the audio device
+                        // (discarding its buffered PCM) and freeze the video
+                        // pacer NOW, before the pipeline teardown's Dispose
+                        // Joins, so there's no audible/visible tail after WMC
+                        // closes the media.
+                        try { _mediaController?.HaltPlaybackNow(); } catch (Exception ex) {
+                            m_logger?.LogError($"AVCTRL: HaltPlaybackNow(close) threw: {ex.Message}");
                         }
 
-                        // Signal the host to close FFME BEFORE we tear down
-                        // RTSPClient — RTSPClient.Stop() disposes the producer
-                        // which races with FFME's demux thread's Read.
+                        // Blank the on-screen video to black right away (pacer is
+                        // already frozen above, so no late frame can un-blank it).
                         try { VideoPipelineClosed?.Invoke(); } catch (Exception ex) {
                             m_logger?.LogError($"AVCTRL: VideoPipelineClosed handler threw: {ex.Message}");
+                        }
+
+                        // Detach the live RTSP session from the controller
+                        // BEFORE stopping it, so any final RTSP exceptions
+                        // raised by Stop() don't propagate as RTSP_DISCONNECT
+                        // (we're closing on purpose). This also tears down the
+                        // decode pipeline.
+                        try { _mediaController?.AttachRtspClient(null); } catch (Exception ex) {
+                            m_logger?.LogError($"AVCTRL: AttachRtspClient(close) threw: {ex.Message}");
                         }
 
                         // Stop RTSP Client
@@ -650,23 +687,28 @@ namespace SoftSled.Components.VirtualChannel {
                         // Reset playback position tracking on Stop.
                         _playbackStartPositionMs = 0;
 
-                        // Detach the live RTSP session from the controller BEFORE stopping it — same reason as CloseMedia.
-                        try { 
-                            _mediaController?.AttachRtspClient(null); 
+                        // Cease playback IMMEDIATELY (stop audio device + freeze
+                        // video pacer) before the teardown — same as CloseMedia.
+                        // Supersedes the old PauseAsync-on-Stop (which, after the
+                        // detach below, couldn't reach the server anyway).
+                        try {
+                            _mediaController?.HaltPlaybackNow();
                         } catch (Exception ex) {
-                            m_logger?.LogError($"AVCTRL: MediaController.AttachRtspClient(stop) threw: {ex.Message}");
+                            m_logger?.LogError($"AVCTRL: HaltPlaybackNow(stop) threw: {ex.Message}");
                         }
 
-                        try { 
-                            _ = _mediaController?.PauseAsync(); 
-                        } catch (Exception ex) {
-                            m_logger?.LogError($"AVCTRL: MediaController.PauseAsync on Stop failed: {ex.Message}");
-                        }
-
-                        try { 
-                            VideoPipelineClosed?.Invoke(); 
+                        // Blank the on-screen video to black right away.
+                        try {
+                            VideoPipelineClosed?.Invoke();
                         } catch (Exception ex) {
                             m_logger?.LogError($"AVCTRL: VideoPipelineClosed handler threw: {ex.Message}");
+                        }
+
+                        // Detach the live RTSP session from the controller BEFORE stopping it — same reason as CloseMedia.
+                        try {
+                            _mediaController?.AttachRtspClient(null);
+                        } catch (Exception ex) {
+                            m_logger?.LogError($"AVCTRL: MediaController.AttachRtspClient(stop) threw: {ex.Message}");
                         }
 
                         // Stop the RTSP Client
@@ -933,7 +975,7 @@ namespace SoftSled.Components.VirtualChannel {
                                 // WMPNss/McxDMS. Reverted to 0.
                                 byte[] trickModeResponse = DSLRCommunication.GetDWORDPropertyResponse(
                                     dispatchRequestHandleArray,
-                                    0
+                                    1
                                 );
                                 // Encapsulate the Response (Doesn't seem to work without this?)
                                 byte[] encapsulatedTrickModeResponse = DSLRCommunication.Encapsulate(trickModeResponse);

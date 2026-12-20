@@ -8,7 +8,7 @@
     <OutputType>WinExe</OutputType>
     <RootNamespace>SoftSledWPF</RootNamespace>
     <AssemblyName>SoftSled</AssemblyName>
-    <TargetFrameworkVersion>v4.6.1</TargetFrameworkVersion>
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
     <ProjectTypeGuids>{60dc8134-eba5-43b8-bcc9-bb4bc16c2548};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
     <WarningLevel>4</WarningLevel>
@@ -106,6 +106,7 @@
     <LangVersion>7.3</LangVersion>
     <ErrorReport>prompt</ErrorReport>
     <Prefer32Bit>true</Prefer32Bit>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <PropertyGroup>
     <ApplicationIcon>wmc.ico</ApplicationIcon>
@@ -171,7 +172,6 @@
     <Reference Include="WindowsBase" />
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
-    <Reference Include="WindowsFormsIntegration" />
   </ItemGroup>
   <ItemGroup>
     <ApplicationDefinition Include="App.xaml">
@@ -183,6 +183,10 @@
       <SubType>Designer</SubType>
     </Page>
     <Page Include="Components\Shell\WmcStyles.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="Components\Shell\AppsMenuPage.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
@@ -206,19 +210,18 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
-    <Page Include="Components\AudioVisual\VideoFpsLab\VideoFpsLabWindow.xaml">
-      <Generator>MSBuild:Compile</Generator>
-      <SubType>Designer</SubType>
-    </Page>
     <Compile Include="App.xaml.cs">
       <DependentUpon>App.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
-    <Compile Include="Components\AudioVisual\VideoFpsLab\LibAvVideoDecoder.cs" />
-    <Compile Include="Components\AudioVisual\VideoFpsLab\LibAvVideoPushDecoder.cs" />
-    <Compile Include="Components\AudioVisual\VideoFpsLab\LiveVideoTap.cs" />
-    <Compile Include="Components\AudioVisual\VideoFpsLab\PtsFramePacer.cs" />
-    <Compile Include="Components\AudioVisual\VideoFpsLab\D3DImagePresenter.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\LibAvVideoPushDecoder.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\PtsFramePacer.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\Yuv420ToBgra.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\D3DImagePresenter.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\IVideoPresenter.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\WriteableBitmapPresenter.cs" />
+    <Compile Include="Components\AudioVisual\Utilities\FfmpegRuntime.cs" />
+    <Compile Include="Components\AudioVisual\ExternalSync\AvSyncPolicy.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\ExternalAudioFormat.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\LibAvAudioDecoder.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\NAudioMasterRenderer.cs" />
@@ -229,8 +232,6 @@
     <Compile Include="Components\AudioVisual\FormatStructures\WAVEFORMATEX.cs" />
     <Compile Include="Components\AudioVisual\WindowsSystemAudio.cs" />
     <Compile Include="Components\AudioVisual\WmrptAudioDepacketizer.cs" />
-    <Compile Include="Components\AudioVisual\WmrptAudioDepacketizerAsync.cs" />
-    <Compile Include="Components\AudioVisual\WmcFastpathAudioDumper.cs" />
     <Compile Include="Components\AudioVisual\WmcFastpathAudioPlayer.cs" />
     <Compile Include="Components\AudioVisual\WmcFastpathRawDumper.cs" />
     <Compile Include="Components\AudioVisual\WmcFastpathOverlayRegionDecoder.cs" />
@@ -239,18 +240,17 @@
     <Compile Include="Components\AudioVisual\SkewInfo.cs" />
     <Compile Include="Components\AudioVisual\SurfaceRouter.cs" />
     <Compile Include="Components\AudioVisual\WmrptVideoDepacketizer.cs" />
-    <Compile Include="Components\AudioVisual\WmrptVideoDepacketizerAsync.cs" />
     <Compile Include="Components\Communication\DSLRCommunication.cs" />
     <Compile Include="Components\Communication\FreeRdpClient.cs" />
     <Compile Include="Components\Communication\DataReceived.cs" />
     <Compile Include="Components\Communication\SoftSledNative.cs" />
     <Compile Include="Components\Configuration\SoftSledConfig.cs" />
     <Compile Include="Components\Configuration\SoftSledConfigManager.cs" />
+    <Compile Include="Components\Configuration\DiagnosticsPaths.cs" />
     <Compile Include="Components\Diagnostics\CompositeLogger.cs" />
     <Compile Include="Components\Diagnostics\FileLogger.cs" />
     <Compile Include="Components\Diagnostics\Logger.cs" />
     <Compile Include="Components\Diagnostics\RtspWireDumper.cs" />
-    <Compile Include="Components\Diagnostics\TextBoxLogger.cs" />
     <Compile Include="Components\Extender\ContentHandler.cs" />
     <Compile Include="Components\Extender\Archive\Crypto.cs" />
     <Compile Include="Components\Extender\ExtenderCapabilities.cs" />
@@ -280,6 +280,7 @@
     <Compile Include="Components\RTSP\Messages\RTSPResponse.cs" />
     <Compile Include="Components\RTSP\Messages\RTSPTransport.cs" />
     <Compile Include="Components\RTSP\RTSPClient.cs" />
+    <Compile Include="Components\RTSP\RtpReorderBuffer.cs" />
     <Compile Include="Components\RTSP\RTSPListener.cs" />
     <Compile Include="Components\RTSP\RTSPMessageEventArgs.cs" />
     <Compile Include="Components\RTSP\RTSPTCPTransport.cs" />
@@ -301,8 +302,12 @@
     <Compile Include="Components\RTSP\Sdp\Timing.cs" />
     <Compile Include="Components\RTSP\UdpSocket.cs" />
     <Compile Include="Components\RTSP\WMFPayloadData.cs" />
+    <Compile Include="Components\Input\McxRemoteInput.cs" />
+    <Compile Include="Components\Input\RemoteCommandCatalog.cs" />
     <Compile Include="Components\Utility\DataUtilities.cs" />
+    <Compile Include="Components\Utility\DisplayKeepAwake.cs" />
     <Compile Include="Components\Utility\Enums.cs" />
+    <Compile Include="Components\Utility\StartupRegistration.cs" />
     <Compile Include="Components\Utility\Utility.cs" />
     <Compile Include="Components\Splash\Objects\SplashScene.cs" />
     <Compile Include="Components\Splash\SplashController.cs" />
@@ -314,6 +319,10 @@
     <Compile Include="Components\Splash\SplashWireReassembler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelAvCtrlHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelSplashHandler.cs" />
+    <Compile Include="Components\VirtualChannel\VirtualChannelSsldCmdHandler.cs" />
+    <Compile Include="Components\VirtualChannel\SsldProtocol.cs" />
+    <Compile Include="Components\Apps\AppLauncher.cs" />
+    <Compile Include="Components\Apps\AppTileRenderer.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelDevCapsHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelMcxSessHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelSendArgs.cs" />
@@ -321,9 +330,17 @@
       <DependentUpon>ShellWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
+    <Compile Include="Components\Shell\TrayIconController.cs" />
     <Compile Include="Components\Shell\LandingPage.xaml.cs">
       <DependentUpon>LandingPage.xaml</DependentUpon>
       <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Components\Shell\AppsMenuPage.xaml.cs">
+      <DependentUpon>AppsMenuPage.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Components\Shell\ConfigPage.Apps.cs">
+      <DependentUpon>ConfigPage.xaml</DependentUpon>
     </Compile>
     <Compile Include="Components\Shell\ConfigPage.xaml.cs">
       <DependentUpon>ConfigPage.xaml</DependentUpon>
@@ -340,10 +357,6 @@
     </Compile>
     <Compile Include="Components\Shell\ExtenderSessionControl.xaml.cs">
       <DependentUpon>ExtenderSessionControl.xaml</DependentUpon>
-      <SubType>Code</SubType>
-    </Compile>
-    <Compile Include="Components\AudioVisual\VideoFpsLab\VideoFpsLabWindow.xaml.cs">
-      <DependentUpon>VideoFpsLabWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
   </ItemGroup>
@@ -443,37 +456,10 @@
     <Content Include="native\x86\softsled-rdp.dll" />
     <Content Include="native\x86\winpr3.dll" />
     <Content Include="native\x86\z.dll" />
-    <Content Include="Tools\ffmpeg\x64\avcodec-58.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\avdevice-58.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\avfilter-7.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\avformat-58.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\avutil-56.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\ffmpeg.exe">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\ffplay.exe">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\ffprobe.exe">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\postproc-55.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\swresample-3.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Tools\ffmpeg\x64\swscale-5.dll">
+    <!-- Bundle the native FFmpeg DLLs for BOTH architectures, preserving the
+         x64\ / x86\ subfolders in the output. FfmpegRuntime.NativeDir() selects
+         the set matching the current process bitness at runtime. -->
+    <Content Include="Tools\ffmpeg\**\*.*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Resource Include="wmc.bmp" />
