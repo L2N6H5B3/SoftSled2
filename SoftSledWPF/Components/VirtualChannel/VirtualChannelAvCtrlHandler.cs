@@ -213,6 +213,29 @@ namespace SoftSled.Components.VirtualChannel {
         // audio pre-roll holds playback for the first ~1s anyway.
         private const int FirstStartAckTimeoutMs = 250;
 
+        // First-Start latch. WMC sends two Start requests in quick
+        // succession at the very beginning of a session — but FFME's
+        // MediaElement.Open is asynchronous and takes ~hundreds of ms
+        // to ~1 s for recorded TV. If we ack the first Start before
+        // the engine has actually opened, WMC thinks playback is
+        // already underway and starts polling GetPosition (and may
+        // skip the BUFFERING_STOP wait), which throws off pacing for
+        // the rest of the session.
+        //
+        // Fix: defer the FIRST Start request's StartResponse until
+        // the media controller reports IsOpen=true. Subsequent Start
+        // requests (the heartbeat / rate-change / seek varieties) ack
+        // immediately as before. Reset in OpenMedia / CloseMedia so a
+        // fresh session goes through the deferral path again.
+        private bool _firstStartSeen;
+        // Wait budget for the first-Start ack. Long enough for FFME
+        // to open a typical recorded-TV stream (~1 s observed) plus
+        // headroom for slow disk / network probes; short enough that
+        // a truly stuck pipeline doesn't leave WMC hanging on the ack
+        // forever — after this timeout we ack anyway and hope for the
+        // best.
+        private const int FirstStartAckTimeoutMs = 5000;
+
         // MS-DMCT sentinel: when the WMC Start request sets Start Time to
         // this value, it means "I don't know — resume from the current
         // playback position rather than seeking". We treat it as zero so
@@ -427,6 +450,12 @@ namespace SoftSled.Components.VirtualChannel {
 
                         // Reset playback position tracking on CloseMedia.
                         _playbackStartPositionMs = 0;
+                        // Re-arm the first-Start deferral for the next
+                        // session — symmetric with OpenMedia. Without
+                        // this, an OpenMedia → CloseMedia → OpenMedia
+                        // round-trip would skip the deferral on the
+                        // second cycle.
+                        _firstStartSeen = false;
 
                         // Cease playback IMMEDIATELY — stop the audio device
                         // (discarding its buffered PCM) and freeze the video

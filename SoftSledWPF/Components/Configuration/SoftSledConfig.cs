@@ -2,12 +2,26 @@ using System.Collections.Generic;
 
 namespace SoftSled.Components.Configuration {
 
-    /// <summary>How SoftSled launches when Windows starts. Persisted in config
-    /// and applied to the HKCU Run key by StartupRegistration.</summary>
-    public enum BootStartMode {
-        Off = 0,
-        Tray = 1,
-        Ui = 2,
+    /// <summary>
+    /// Which playback engine to use for AV pipeline. Three options:
+    /// <list type="bullet">
+    ///   <item><c>Ffme</c> — Unosquare.FFME-based MediaElement +
+    ///   MPEG-PS/TS muxer + AsfFfmeInputStream + AudioSilenceInjector.
+    ///   The proven legacy path.</item>
+    ///   <item><c>DirectLibAv</c> — SoftSledPlaybackEngine: per-stream
+    ///   libav decoders + WPF or D3DImage renderer + NAudio output.
+    ///   No muxer roundtrip; finer trick-play control.</item>
+    ///   <item><c>MediaFoundation</c> — SharpDX.MediaFoundation
+    ///   MediaEngine consuming a ByteStream from the existing AsfStreamProducer.
+    ///   Uses Windows' built-in hardware-accelerated decoders +
+    ///   MediaEngine's audio renderer; frames rendered via
+    ///   TransferVideoFrame into a D3DImage. Experimental.</item>
+    /// </list>
+    /// </summary>
+    public enum PlaybackEngineKind {
+        Ffme = 0,
+        DirectLibAv = 1,
+        MediaFoundation = 2,
     }
 
     public class SoftSledConfig {
