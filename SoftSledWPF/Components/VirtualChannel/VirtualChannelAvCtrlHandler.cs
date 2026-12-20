@@ -176,11 +176,20 @@ namespace SoftSled.Components.VirtualChannel {
         // the divide-by-10 happens only at the wire-packing call sites
         // (search for "/* /10 for 10ms units */" in this file).
         //
-        // The legacy stopwatch fallback has been removed — position now
-        // tracks the FFME MediaController's actual decoder clock. If the
-        // controller isn't available yet (very early in the session),
-        // we just report _playbackStartPositionMs unchanged.
-        private long _playbackStartPositionMs;   // StartPayloadStartTime from WMC (0 for fresh play)
+        // Position = last seek target + what the controller's audio clock has
+        // played since. Before the controller opens the clock reads 0, so this is
+        // just the requested start position.
+        private readonly PlaybackPositionTracker _position = new PlaybackPositionTracker();
+
+        /// <summary>The controller's audio clock (ms played since the media
+        /// opened), or 0 if it isn't open yet.</summary>
+        private long PlayedClockMs() {
+            try {
+                if (_mediaController != null && _mediaController.IsOpen)
+                    return (long)_mediaController.Position.TotalMilliseconds;
+            } catch { /* controller not ready */ }
+            return 0;
+        }
 
         // First-Start latch. WMC sends two Start requests in quick
         // succession at the very beginning of a session — but FFME's
@@ -426,7 +435,7 @@ namespace SoftSled.Components.VirtualChannel {
                         m_logger?.LogDebug("AVCTRL: CloseMedia");
 
                         // Reset playback position tracking on CloseMedia.
-                        _playbackStartPositionMs = 0;
+                        _position.Reset();
 
                         // Cease playback IMMEDIATELY — stop the audio device
                         // (discarding its buffered PCM) and freeze the video
@@ -480,11 +489,9 @@ namespace SoftSled.Components.VirtualChannel {
                         m_logger?.LogDebug($"AVCTRL: Start - StartTime ({StartPayloadStartTime}) UseOptimisedPreroll ({StartPayloadUseOptimisedPreroll}) PlayRate ({StartPayloadRequestedPlayRate}) AvailableBandwidth ({StartPayloadAvailableBandwidth})");
 
                         // Start Time is in milliseconds per MS-DMCT §2.2.1.3.1.
-                        // The sentinel 0xFFFFFFFFFFFFFFFF means "resume from
-                        // current position" (typical after Pause). Treat it
-                        // as zero — GetPosition will return whatever the
-                        // controller reports (which after resume is the
-                        // pause-time position).
+                        // The sentinel 0xFFFFFFFFFFFFFFFF means "carry on from
+                        // the current position" (after Pause, and on every FF/RW
+                        // speed change), so the tracked position is left alone.
                         //
                         // NOTE: a Start with StartTime=0 immediately after a
                         // fresh OpenMedia is the default "play from the
@@ -497,21 +504,14 @@ namespace SoftSled.Components.VirtualChannel {
                         // *non-zero* StartTime as a real seek request.
                         bool isExplicitSeek = (StartPayloadStartTime != StartTimeSentinelResume) && (StartPayloadStartTime > 0);
 
-                        // Capture where we ACTUALLY are BEFORE overwriting
-                        // _playbackStartPositionMs below. The seek-vs-heartbeat
-                        // delta check needs the real current position; if it
-                        // reads _playbackStartPositionMs after we've stored the
-                        // requested StartTime into it, it compares StartTime to
-                        // itself (delta≈0) and EVERY real seek (progress-bar
-                        // scrub) is mistaken for a position heartbeat and
-                        // dropped. (Observed: dragging the scrubber never sought.)
-                        long currentPlaybackMs = _playbackStartPositionMs;
-                        try {
-                            if (_mediaController != null && _mediaController.IsOpen)
-                                currentPlaybackMs += (long)_mediaController.Position.TotalMilliseconds;
-                        } catch { /* controller not ready — use cached base */ }
-
-                        _playbackStartPositionMs = (StartPayloadStartTime == StartTimeSentinelResume) ? 0L : StartPayloadStartTime;
+                        // Compare against where we are BEFORE recording the new
+                        // position below; afterwards the two always match and
+                        // every real seek would be dropped as a heartbeat.
+                        long clockMs = PlayedClockMs();
+                        long currentPlaybackMs = _position.Current(clockMs);
+                        bool isSamePlace = _position.IsSamePlace(StartPayloadStartTime, clockMs);
+                        if (StartPayloadStartTime != StartTimeSentinelResume)
+                            _position.StartedAt(StartPayloadStartTime, clockMs);
 
                         // Decode the WMC PlayRate. NOTE: the wire encoding
                         // is not 100% nailed down from existing captures —
@@ -522,6 +522,7 @@ namespace SoftSled.Components.VirtualChannel {
                         // requests. Unknown / zero / negative → 1.0x.
                         double rate = DecodePlayRate(StartPayloadRequestedPlayRate);
                         bool isExplicitRate = System.Math.Abs(rate - 1.0) > 0.0001;
+                        if (isExplicitRate) _position.TrickPlayStarted();
 
                         // Bandwidth / preroll hints — only push when WMC
                         // gave us a real value. Default-zero AvailableBandwidth
@@ -562,16 +563,14 @@ namespace SoftSled.Components.VirtualChannel {
                         // Outside that window it's a real jump (chapter
                         // skip, scrub).
                         if (isExplicitSeek) {
-                            // Use the position captured BEFORE _playbackStartPositionMs
-                            // was overwritten with this StartTime (see above).
-                            long currentMs = currentPlaybackMs;
-                            long delta = System.Math.Abs(StartPayloadStartTime - currentMs);
-                            if (delta <= 2000) {
+                            if (isSamePlace) {
                                 m_logger?.LogInfo(
                                     $"AVCTRL: Start StartTime={StartPayloadStartTime}ms within " +
-                                    $"±2s of current {currentMs}ms (delta={delta}ms) — treating " +
+                                    $"±2s of current {currentPlaybackMs}ms — treating " +
                                     $"as position heartbeat, NOT issuing seek");
                             } else {
+                                m_logger?.LogInfo(
+                                    $"AVCTRL: seeking to {StartPayloadStartTime}ms from {currentPlaybackMs}ms");
                                 try {
                                     _ = _mediaController?.SeekAsync(
                                             TimeSpan.FromMilliseconds(StartPayloadStartTime));
@@ -656,7 +655,7 @@ namespace SoftSled.Components.VirtualChannel {
                         m_logger?.LogDebug("AVCTRL: Stop");
 
                         // Reset playback position tracking on Stop.
-                        _playbackStartPositionMs = 0;
+                        _position.Reset();
 
                         // Cease playback IMMEDIATELY (stop audio device + freeze
                         // video pacer) before the teardown — same as CloseMedia.
@@ -725,12 +724,7 @@ namespace SoftSled.Components.VirtualChannel {
                     // GetPosition Request
                     else if (dispatchFunctionHandle == 6) {
 
-                        long mediaPositionMs;
-                        if (_mediaController != null && _mediaController.IsOpen) {
-                            mediaPositionMs = _playbackStartPositionMs + (long)_mediaController.Position.TotalMilliseconds;
-                        } else {
-                            mediaPositionMs = _playbackStartPositionMs;
-                        }
+                        long mediaPositionMs = _position.Current(PlayedClockMs());
 
                         // MS-DMCT §2.2.1.6: Position is delivered to WMC in units of 10 milliseconds. Convert at wire time.
                         long mediaPositionWire = mediaPositionMs / 10;

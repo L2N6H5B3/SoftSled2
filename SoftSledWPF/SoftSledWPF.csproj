@@ -314,6 +314,7 @@
     <Compile Include="Components\Splash\SplashRenderHost.cs" />
     <Compile Include="Components\Splash\SplashSoundPlayer.cs" />
     <Compile Include="Components\Splash\SplashWireReassembler.cs" />
+    <Compile Include="Components\VirtualChannel\PlaybackPositionTracker.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelAvCtrlHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelSplashHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelDevCapsHandler.cs" />
