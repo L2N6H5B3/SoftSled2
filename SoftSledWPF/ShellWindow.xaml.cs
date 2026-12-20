@@ -38,6 +38,15 @@ namespace SoftSledWPF {
         // (WindowStyle=None, Maximized). Toggled by F11 and by the
         // RunFullScreen config tickbox.
         private bool _isFullScreen;
+        internal bool IsFullScreen => _isFullScreen;
+
+        // ---- Launched local apps (SSLDCMD app.launch / Apps settings) ----
+        // Owns "minimize SoftSled while a launched app runs, come back when it
+        // exits / on Green". See AppLauncher for the rules.
+        internal SoftSled.Components.Apps.AppLauncher AppLauncher { get; private set; }
+        // Window state to restore when the launched app hands back (windowed
+        // mode only; fullscreen always restores Maximized).
+        private WindowState _preAppWindowState = WindowState.Normal;
 
         // ---- Window aspect-ratio lock ---------------------------------
         // When enabled, interactive resize is constrained (via WM_SIZING)
@@ -85,6 +94,32 @@ namespace SoftSledWPF {
             // A second launch (e.g. double-click while idling in the tray) asks
             // the running instance to surface.
             App.ActivateRequested += ShowFromTray;
+
+            AppLauncher = new SoftSled.Components.Apps.AppLauncher(
+                _logger, Dispatcher, HideForLaunchedApp, RestoreAfterLaunchedApp);
+        }
+
+        /// <summary>AppLauncher hide hook: minimize WITHOUT folding to the tray
+        /// (StateChanged checks IsHidingSoftSled), so the RDP session — and
+        /// Media Center's place — survive while the app runs.</summary>
+        private void HideForLaunchedApp() {
+            _preAppWindowState = WindowState == WindowState.Minimized ? WindowState.Normal : WindowState;
+            WindowState = WindowState.Minimized;
+        }
+
+        /// <summary>AppLauncher restore hook (app exited / Green pressed).</summary>
+        private void RestoreAfterLaunchedApp() {
+            if (_inTray) return;
+            WindowState = _isFullScreen ? WindowState.Maximized : _preAppWindowState;
+            Activate();
+            // Foreground lock: a background process usually may not take
+            // focus when another app's window closes, so Activate() alone can
+            // just flash the taskbar. Briefly going Topmost at least raises the
+            // window to the top so the TV shows Media Center again; remote
+            // input reaches us regardless (Raw Input INPUTSINK).
+            Topmost = true;
+            Topmost = false;
+            Focus();
         }
 
         private void ShellWindow_Loaded(object sender, RoutedEventArgs e) {
@@ -374,6 +409,9 @@ namespace SoftSledWPF {
                 // raises CloseRequested so the shell pops the page.
                 return cfg.HandleBack();
             }
+            if (CurrentPage is AppsMenuPage apps) {
+                return apps.HandleBack();
+            }
             if (CurrentPage is PairingPage pp) {
                 pp.CancelFromShell();
                 return true;
@@ -427,6 +465,7 @@ namespace SoftSledWPF {
         private void ShowLanding() {
             var landing = new LandingPage();
             landing.StartExtenderRequested += Landing_StartExtenderRequested;
+            landing.AppsRequested          += Landing_AppsRequested;
             landing.SettingsRequested      += Landing_SettingsRequested;
             landing.QuitRequested          += Landing_QuitRequested;
             ReplacePage(landing);
@@ -446,6 +485,12 @@ namespace SoftSledWPF {
 
         private void Landing_StartExtenderRequested(object sender, EventArgs e) {
             StartExtenderSession();
+        }
+
+        private void Landing_AppsRequested(object sender, EventArgs e) {
+            var appsPage = new AppsMenuPage();
+            appsPage.CloseRequested += (s, _) => PopPage();
+            PushPage(appsPage);
         }
 
         private void Landing_SettingsRequested(object sender, EventArgs e) {
@@ -542,6 +587,15 @@ namespace SoftSledWPF {
 
         private void ShellWindow_StateChanged(object sender, EventArgs e) {
             // User pressed minimize: fold to the tray instead (when enabled).
+            // A launched app has us minimized on purpose: never fold to the
+            // tray then (that would drop the RDP session). And if the user
+            // brings SoftSled back by hand (taskbar/alt-tab), treat it as
+            // "returned" so remote input flows to WMC again.
+            if (AppLauncher != null && AppLauncher.IsHidingSoftSled) {
+                if (WindowState != WindowState.Minimized)
+                    AppLauncher.ReturnToSoftSled("window restored by user");
+                return;
+            }
             if (WindowState == WindowState.Minimized && !_inTray && TrayModeEnabled) {
                 HideToTray();
             }
@@ -672,6 +726,13 @@ namespace SoftSledWPF {
         /// WMC over RDP. When idle, the Green Start button opens SoftSled into the
         /// extender session (other buttons do nothing until a session is up).</summary>
         private void OnRemoteCommand(int cmdId) {
+            // A launched app is in front: remote input (Raw Input INPUTSINK)
+            // must not drive Media Center behind it. Green brings SoftSled back.
+            if (AppLauncher != null && AppLauncher.IsHidingSoftSled) {
+                if (cmdId == RemoteCmdGreenStart) AppLauncher.ReturnToSoftSled("Green button");
+                else _logger?.LogInfo($"[apps] remote cmd {cmdId} not forwarded — a launched app is in front (Green returns)");
+                return;
+            }
             // Green: send Win+Alt+Enter directly in a session; open SoftSled when idle.
             if (cmdId == RemoteCmdGreenStart) {
                 if (CurrentPage is ExtenderSessionControl gsession) {
@@ -696,6 +757,7 @@ namespace SoftSledWPF {
         /// <summary>Off-table remote buttons (e.g. Skip/Replay) → forward the
         /// built-in WMC shortcut chord directly. Session-only.</summary>
         private void OnRemoteKeyChord(int[] codes) {
+            if (AppLauncher != null && AppLauncher.IsHidingSoftSled) return;   // see OnRemoteCommand
             if (CurrentPage is ExtenderSessionControl session) {
                 session.SendScanCodeChordToWmc(codes);
             }
@@ -704,6 +766,7 @@ namespace SoftSledWPF {
         /// <summary>A client-side (not-forwarded) remote action, e.g. the
         /// rebindable Exit Session command that used to be hard-wired to ESC.</summary>
         private void OnRemoteLocalAction(RemoteLocalAction action) {
+            if (AppLauncher != null && AppLauncher.IsHidingSoftSled) return;   // see OnRemoteCommand
             switch (action) {
                 case RemoteLocalAction.ExitSession:
                     // Mirror the old ESC-in-session behaviour: cleanly disconnect

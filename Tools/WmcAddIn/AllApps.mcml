@@ -1,0 +1,101 @@
+<Mcml xmlns="http://schemas.microsoft.com/2006/mcml"
+      xmlns:cor="assembly://MsCorLib/System"
+      xmlns:a="assembly://SoftSled.WmcAddIn/SoftSled.WmcAddIn"
+      xmlns:me="Me">
+
+  <!--
+    Extender Apps - "All apps" page. Every app configured on the SoftSled
+    extender as a 16:9 tile in a wrapping grid: greyscale until focused, colour
+    when focused. OK/Enter (or a click) starts the app on the extender PC.
+    Model: SoftSled.WmcAddIn.AllAppsPage / AppTile (AppsPage.cs).
+    Markup patterns mirror Media Center's own (Microsoft.MediaCenter.Shell).
+  -->
+
+  <UI Name="AllApps">
+    <Properties>
+      <a:AllAppsPage Name="Page" AllAppsPage="$Required"/>
+    </Properties>
+
+    <Locals>
+      <ScrollingHandler Name="ScrollingHandler" HandlerStage="Bubbled"/>
+      <ScrollingData Name="ScrollingData"/>
+      <FlowLayout Name="Grid" Orientation="Horizontal" AllowWrap="true" Spacing="36,30"/>
+    </Locals>
+
+    <Rules>
+      <Default Target="[ScrollingHandler.ScrollingData]" Value="[ScrollingData]"/>
+    </Rules>
+
+    <Content>
+      <Panel Layout="Form">
+        <Children>
+
+          <Text Name="Title" Content="[Page.Title]" Color="White" Font="Segoe Media Center Light, 44">
+            <LayoutInput>
+              <FormLayoutInput Left="Parent,0,90" Top="Parent,0,48"/>
+            </LayoutInput>
+          </Text>
+
+          <Scroller Name="Scroller" Orientation="Vertical" FadeSize="-20" ScrollingData="[ScrollingData]">
+            <LayoutInput>
+              <FormLayoutInput Left="Parent,0,90" Top="Parent,0,140" Right="Parent,1,-90" Bottom="Parent,1,-40"/>
+            </LayoutInput>
+            <Children>
+              <Repeater Name="Repeater" Source="[Page.Apps]" ContentName="Item" Layout="[Grid]"/>
+            </Children>
+          </Scroller>
+
+        </Children>
+      </Panel>
+    </Content>
+
+    <Content Name="Item">
+      <me:AppTileView Model="[RepeatedItem!a:AppTile]"/>
+    </Content>
+  </UI>
+
+  <!-- One app: picture + name. Colour + white frame + bright label on focus. -->
+  <UI Name="AppTileView">
+    <Properties>
+      <a:AppTile Name="Model" AppTile="$Required"/>
+    </Properties>
+
+    <Locals>
+      <ClickHandler Name="Clicker"/>
+    </Locals>
+
+    <Rules>
+      <Default Target="[Input.KeyInteractive]" Value="true"/>
+
+      <Changed Source="[Clicker.Invoked]">
+        <Actions>
+          <Invoke Target="[Model.Launch]"/>
+        </Actions>
+      </Changed>
+
+      <Condition Source="[Input.KeyFocus]" SourceValue="true">
+        <Actions>
+          <Set Target="[Picture.Content]" Value="[Model.FocusImage]"/>
+          <Set Target="[Frame.Content]" Value="White"/>
+          <Set Target="[Label.Color]" Value="White"/>
+        </Actions>
+      </Condition>
+    </Rules>
+
+    <Content>
+      <Panel Layout="VerticalFlow">
+        <Children>
+          <ColorFill Name="Frame" Content="Transparent" Padding="4,4,4,4">
+            <Children>
+              <Graphic Name="Picture" Content="[Model.InactiveImage]"
+                       MinimumSize="320,180" MaximumSize="320,180"/>
+            </Children>
+          </ColorFill>
+          <Text Name="Label" Content="[Model.Name]" Color="Gray"
+                Font="Segoe Media Center, 20" MaximumSize="328,0" Margins="4,6,0,0"/>
+        </Children>
+      </Panel>
+    </Content>
+  </UI>
+
+</Mcml>

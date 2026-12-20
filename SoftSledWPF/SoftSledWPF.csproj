@@ -186,6 +186,10 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="Components\Shell\AppsMenuPage.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Components\Shell\LandingPage.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -315,6 +319,10 @@
     <Compile Include="Components\Splash\SplashWireReassembler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelAvCtrlHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelSplashHandler.cs" />
+    <Compile Include="Components\VirtualChannel\VirtualChannelSsldCmdHandler.cs" />
+    <Compile Include="Components\VirtualChannel\SsldProtocol.cs" />
+    <Compile Include="Components\Apps\AppLauncher.cs" />
+    <Compile Include="Components\Apps\AppTileRenderer.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelDevCapsHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelMcxSessHandler.cs" />
     <Compile Include="Components\VirtualChannel\VirtualChannelSendArgs.cs" />
@@ -326,6 +334,13 @@
     <Compile Include="Components\Shell\LandingPage.xaml.cs">
       <DependentUpon>LandingPage.xaml</DependentUpon>
       <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Components\Shell\AppsMenuPage.xaml.cs">
+      <DependentUpon>AppsMenuPage.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Components\Shell\ConfigPage.Apps.cs">
+      <DependentUpon>ConfigPage.xaml</DependentUpon>
     </Compile>
     <Compile Include="Components\Shell\ConfigPage.xaml.cs">
       <DependentUpon>ConfigPage.xaml</DependentUpon>
