@@ -61,6 +61,7 @@ namespace SoftSledWPF.Components.Shell {
         private VirtualChannelDevCapsHandler DevCapsHandler;
         private VirtualChannelMcxSessHandler McxSessHandler;
         private VirtualChannelSplashHandler SplashHandler;
+        private VirtualChannelSsldCmdHandler SsldCmdHandler;
 
         private SoftSled.Components.Splash.SplashController _splashController;
         private SoftSled.Components.AudioVisual.SurfaceRouter _surfaceRouter;
@@ -594,7 +595,7 @@ namespace SoftSledWPF.Components.Shell {
             // from any thread here.
             if (cfg.LogRdpFps)
                 freeRdpClient.FrameStats += FreeRdpClient_FrameStats;
-            foreach (var ch in new[] { "McxSess", "devcaps", "avctrl", "splash" })
+            foreach (var ch in new[] { "McxSess", "devcaps", "avctrl", "splash", SoftSledCmdChannel })
                 freeRdpClient.RegisterChannel(ch);
 
 
@@ -629,6 +630,11 @@ namespace SoftSledWPF.Components.Shell {
             AvCtrlHandler.VirtualChannelSend += On_VirtualChannelSend;
             SplashHandler = new VirtualChannelSplashHandler(m_logger);
             SplashHandler.VirtualChannelSend += On_VirtualChannelSend;
+            SsldCmdHandler = new VirtualChannelSsldCmdHandler(
+                cfg.LogSsldCmdChannel ? m_logger : null, m_logger,
+                a => Dispatcher.BeginInvoke(a));
+            SsldCmdHandler.VirtualChannelSend += On_VirtualChannelSend;
+            RegisterSsldSettings(SsldCmdHandler);
 
             // Playback controller: audio is decoded via libav and rendered
             // through NAudio (the master clock); video is decoded via libav and
@@ -1299,6 +1305,125 @@ namespace SoftSledWPF.Components.Shell {
                               $"(video {(trim >= 0 ? "earlier" : "later")})");
         }
 
+        // ---- SSLDCMD: SoftSled private command channel ------------------------
+        // Custom static virtual channel so code running inside the extender's
+        // session on the host (e.g. a WMC Extras add-in) can query/drive this
+        // client via WTSVirtualChannelOpen(..., "SSLDCMD"). Protocol:
+        // Tools/Documents/SSLDCMD-Protocol.md; handler: VirtualChannelSsldCmdHandler.
+        private const string SoftSledCmdChannel = VirtualChannelSsldCmdHandler.ChannelName;
+
+        /// <summary>The SSLDCMD settings registry (spec §5). Stage 1: read-only
+        /// getters; they run on the UI thread. Only keys with a real backing
+        /// value are registered — more (video.zoom, playback.codec/fps, …)
+        /// arrive with the stages that implement them.</summary>
+        private void RegisterSsldSettings(VirtualChannelSsldCmdHandler h) {
+            string B(bool v) => v ? "true" : "false";
+
+            h.Register(new SsldSetting {
+                Key = "avsync.trimms", Type = "int", Applies = "now",
+                Get = () => _extSyncController?.CurrentAudioSyncTrimMs.ToString() ?? "" });
+            h.Register(new SsldSetting {
+                Key = "avsync.baselinems", Type = "int", Applies = "nextmedia",
+                Get = () => SoftSledConfigManager.ReadConfig().AudioSyncOffsetMs.ToString() });
+            h.Register(new SsldSetting {
+                Key = "video.jitterbufferms", Type = "int", Applies = "nextmedia",
+                Get = () => SoftSledConfigManager.ReadConfig().VideoJitterBufferMs.ToString() });
+            h.Register(new SsldSetting {
+                Key = "video.acceleration3d", Type = "bool", Applies = "reconnect",
+                Get = () => B(SoftSledConfigManager.ReadConfig().Enable3DAcceleration) });
+            h.Register(new SsldSetting {
+                Key = "display.fullscreen", Type = "bool", Applies = "now",
+                Get = () => ShellHost is ShellWindow w ? B(w.IsFullScreen) : "" });
+            h.Register(new SsldSetting {
+                Key = "display.overscan", Type = "bool", Applies = "reconnect",
+                Get = () => B(SoftSledConfigManager.ReadConfig().EnableOverscanMargin) });
+            h.Register(new SsldSetting {
+                Key = "audio.uisounds", Type = "bool", Applies = "now",
+                Get = () => B(SoftSledConfigManager.ReadConfig().EnableUiSounds) });
+            h.Register(new SsldSetting {
+                Key = "playback.state", Type = "enum", ReadOnly = true, Applies = "-",
+                Get = () => {
+                    var c = _extSyncController;
+                    if (c == null || !c.IsOpen) return "idle";
+                    return c.IsPaused ? "paused" : "playing";
+                } });
+            h.Register(new SsldSetting {
+                Key = "session.resolution", Type = "string", ReadOnly = true, Applies = "-",
+                Get = () => freeRdpClient?.Bitmap is System.Windows.Media.Imaging.BitmapSource b
+                            ? $"{b.PixelWidth}x{b.PixelHeight}" : "" });
+            h.Register(new SsldSetting {
+                Key = "app.running", Type = "string", ReadOnly = true, Applies = "-",
+                Get = () => ShellHost?.AppLauncher?.RunningAppId ?? "" });
+
+            // ---- Local app launching (WMC "SoftSled Apps" add-in) ----------
+            // `apps` lists ONLY the user-configured LaunchableApps; the host
+            // launches by id, never by path.
+            h.RegisterCommand("apps", req => {
+                var apps = SoftSledConfigManager.ReadConfig().LaunchableApps
+                           ?? new System.Collections.Generic.List<LaunchableApp>();
+                var resp = SsldMessage.Ok(req.RequestId).Add("count", apps.Count.ToString());
+                for (int i = 0; i < apps.Count; i++) {
+                    resp.Add($"app.{i}.id", apps[i].Id ?? "");
+                    resp.Add($"app.{i}.name", apps[i].Name ?? "");
+                    resp.Add($"app.{i}.fav", apps[i].Favourite ? "true" : "false");
+                    // Tile content hash: the add-in names its cached copies
+                    // by it and re-fetches (via `tile`) only when it changes.
+                    resp.Add($"app.{i}.tile", SoftSled.Components.Apps.AppTileRenderer.GetHash(apps[i]));
+                }
+                return resp.Add("running", ShellHost?.AppLauncher?.RunningAppId ?? "");
+            });
+            // `tile id=<id> variant=focus|inactive [offset=N]` -> one chunk of
+            // the 16:9 PNG as base64 (`data`), plus `total` bytes, `offset`,
+            // `hash`. Chunked because a frame is capped at 64 KiB; the caller
+            // repeats with offset += decoded length until offset == total.
+            h.RegisterCommand("tile", req => {
+                string id = req.Get("id");
+                bool allTile = id == SoftSled.Components.Apps.AppTileRenderer.AllAppsId;   // the "All apps" tile
+                var app = allTile ? null : SoftSled.Components.Apps.AppLauncher.Find(id);
+                if (app == null && !allTile)
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, $"no application with id '{id}'").Add("key", "id");
+                string variant = (req.Get("variant") ?? "focus").ToLowerInvariant();
+                if (variant != "focus" && variant != "inactive")
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "variant must be focus or inactive").Add("key", "variant");
+                int.TryParse(req.Get("offset") ?? "0", out int offset);
+                byte[] png = allTile
+                    ? SoftSled.Components.Apps.AppTileRenderer.GetAllAppsPng(variant == "focus")
+                    : SoftSled.Components.Apps.AppTileRenderer.GetPng(app, variant == "focus");
+                if (offset < 0 || offset > png.Length)
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "offset out of range").Add("key", "offset");
+                // 12 KiB raw = ~16 KiB per frame. Large SSLDCMD frames are silently
+                // lost on the way to the host (Win7 HTPC, 2026-11-16: a 23 KiB tile
+                // = ~31 KiB frame arrived; 36 KiB chunks = ~49 KiB frames never did,
+                // so every sync stalled on the first tile over 36 KiB). Keep frames
+                // well under 32 KiB.
+                const int Chunk = 12 * 1024;
+                int n = Math.Min(Chunk, png.Length - offset);
+                return SsldMessage.Ok(req.RequestId)
+                    .Add("hash", allTile ? SoftSled.Components.Apps.AppTileRenderer.AllAppsHash
+                                         : SoftSled.Components.Apps.AppTileRenderer.GetHash(app))
+                    .Add("total", png.Length.ToString())
+                    .Add("offset", offset.ToString())
+                    .Add("data", Convert.ToBase64String(png, offset, n));
+            });
+            h.RegisterAction("app.launch", req => {
+                string id = req.Get("id");
+                if (string.IsNullOrWhiteSpace(id))
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "app.launch needs id=").Add("key", "id");
+                var launcher = ShellHost?.AppLauncher;
+                if (launcher == null)
+                    return SsldMessage.Error(req.RequestId, SsldError.NotAvailable, "launcher not available");
+                var r = launcher.Launch(id);
+                if (r.NotFound) return SsldMessage.Error(req.RequestId, SsldError.BadValue, r.Error).Add("key", "id");
+                if (r.Busy)     return SsldMessage.Error(req.RequestId, SsldError.Busy, r.Error);
+                if (!r.Ok)      return SsldMessage.Error(req.RequestId, SsldError.NotAvailable, r.Error);
+                return SsldMessage.Ok(req.RequestId)
+                    .Add("pid", r.Pid.ToString())
+                    .Add("name", SoftSled.Components.Apps.AppLauncher.Find(id)?.Name ?? "");
+            });
+        }
+
+        private ShellWindow ShellHost => Window.GetWindow(this) as ShellWindow;
+
         private void FreeRdpClient_DataReceived(object sender, DataReceived e) {
             try {
                 if (e.channelName == "McxSess") {
@@ -1309,6 +1434,8 @@ namespace SoftSledWPF.Components.Shell {
                     AvCtrlHandler.ProcessData(e.data);
                 } else if (e.channelName == "splash") {
                     SplashHandler.ProcessData(e.data);
+                } else if (e.channelName == SoftSledCmdChannel) {
+                    SsldCmdHandler.ProcessData(e.data);
                 } else {
                     MessageBox.Show("Unhandled data on channel " + e.channelName);
                     m_logger.LogDebug($"{e.channelName} Bytes: " + BitConverter.ToString(e.data));
@@ -1319,7 +1446,8 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void On_VirtualChannelSend(object sender, VirtualChannelSendArgs e) {
-            freeRdpClient.SendOnVirtualChannel(e.channelName, e.data);
+            if (!freeRdpClient.SendOnVirtualChannel(e.channelName, e.data))
+                m_logger?.LogError($"[vc] send on '{e.channelName}' FAILED ({e.data?.Length ?? 0} B) - data dropped");
 
             //// Additional Code to attempt to start the Splash Handshake
             //if (e.channelName == "devcaps" && e.additional == "BIG") {
@@ -1345,6 +1473,7 @@ namespace SoftSledWPF.Components.Shell {
                 // shellOpen=false (the channel goes away with the socket).
                 _sessionActive = false;
                 try { _splashController?.Reset(); } catch { }
+                try { SsldCmdHandler?.Reset(); } catch { }
             }
 
             Dispatcher.BeginInvoke(new Action(() => {

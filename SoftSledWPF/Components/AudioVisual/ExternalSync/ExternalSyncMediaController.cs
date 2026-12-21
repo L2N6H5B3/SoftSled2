@@ -1247,6 +1247,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
 
         public bool IsOpen => _isOpen && _renderer != null;
 
+        /// <summary>True while RTSP-paused (between PauseAsync and the next PlayAsync).</summary>
+        public bool IsPaused => _paused;
+
         public Task WaitUntilOpenAsync(int timeoutMs) {
             if (IsOpen) return Task.CompletedTask;
             var tcs = _openTcs;
