@@ -27,8 +27,9 @@ namespace SoftSled.Components.RTSP {
     /// </summary>
     internal sealed class RtpReorderBuffer {
 
-        /// <summary>In-order delivery to the depacketizer.</summary>
-        public delegate void Deliver(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker);
+        /// <summary>In-order delivery to the depacketizer. The payload type comes
+        /// along so a format change is seen at the exact packet it applies to.</summary>
+        public delegate void Deliver(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker, int pt);
 
         private readonly Deliver _deliver;
         private readonly Action<string> _log;
@@ -52,6 +53,7 @@ namespace SoftSled.Components.RTSP {
             public ushort Seq;
             public uint Ts;
             public bool Marker;
+            public int Pt;
         }
         private readonly Slot[] _slots = new Slot[Window];
 
@@ -105,7 +107,7 @@ namespace SoftSled.Components.RTSP {
             _resetPending = true;   // volatile write — publishes the two above
         }
 
-        public void Accept(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker) {
+        public void Accept(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker, int pt) {
             if (_resetPending) {
                 _resetPending = false;
                 for (int i = 0; i < _slots.Length; i++) { _slots[i].Present = false; _slots[i].Payload = null; }
@@ -129,7 +131,7 @@ namespace SoftSled.Components.RTSP {
             if (!_init) {
                 _init = true;
                 _nextSeq = seq;
-                Emit(payload, len, ssrc, seq, ts, marker);
+                Emit(payload, len, ssrc, seq, ts, marker, pt);
                 _nextSeq++;
                 DrainContiguous();
                 return;
@@ -139,7 +141,7 @@ namespace SoftSled.Components.RTSP {
 
             if (diff == 0) {
                 // In order — the common case.
-                Emit(payload, len, ssrc, seq, ts, marker);
+                Emit(payload, len, ssrc, seq, ts, marker, pt);
                 _nextSeq++;
                 DrainContiguous();
                 MaybeLog();
@@ -157,7 +159,7 @@ namespace SoftSled.Components.RTSP {
                 // (seek / SSRC change). Flush what we hold in order, then resync.
                 FlushInOrder();
                 _nextSeq = seq;
-                Emit(payload, len, ssrc, seq, ts, marker);
+                Emit(payload, len, ssrc, seq, ts, marker, pt);
                 _nextSeq++;
                 DrainContiguous();
                 MaybeLog();
@@ -170,7 +172,7 @@ namespace SoftSled.Components.RTSP {
             if (!(_slots[idx].Present && _slots[idx].Seq == seq)) _buffered++;
             _slots[idx] = new Slot {
                 Present = true, Payload = payload, Len = len,
-                Ssrc = ssrc, Seq = seq, Ts = ts, Marker = marker,
+                Ssrc = ssrc, Seq = seq, Ts = ts, Marker = marker, Pt = pt,
             };
             // Held too far past a still-missing seq → that gap is real loss.
             if (diff >= MaxHold) ForceSkipToEarliest();
@@ -185,7 +187,7 @@ namespace SoftSled.Components.RTSP {
                 var s = _slots[idx];
                 _slots[idx].Present = false; _slots[idx].Payload = null; _buffered--;
                 _reorderedAbsorbed++;   // it arrived early and waited — a reorder we hid
-                Emit(s.Payload, s.Len, s.Ssrc, s.Seq, s.Ts, s.Marker);
+                Emit(s.Payload, s.Len, s.Ssrc, s.Seq, s.Ts, s.Marker, s.Pt);
                 _nextSeq++;
             }
         }
@@ -217,7 +219,7 @@ namespace SoftSled.Components.RTSP {
                 if (_slots[idx].Present && _slots[idx].Seq == seq) {
                     var s = _slots[idx];
                     _slots[idx].Present = false; _slots[idx].Payload = null; _buffered--;
-                    Emit(s.Payload, s.Len, s.Ssrc, s.Seq, s.Ts, s.Marker);
+                    Emit(s.Payload, s.Len, s.Ssrc, s.Seq, s.Ts, s.Marker, s.Pt);
                 }
             }
             if (_buffered != 0) {   // clear any stragglers outside the scan
@@ -226,9 +228,9 @@ namespace SoftSled.Components.RTSP {
             }
         }
 
-        private void Emit(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker) {
+        private void Emit(byte[] payload, int len, uint ssrc, ushort seq, uint ts, bool marker, int pt) {
             _delivered++;
-            _deliver(payload, len, ssrc, seq, ts, marker);
+            _deliver(payload, len, ssrc, seq, ts, marker, pt);
         }
 
         private void MaybeLog() {

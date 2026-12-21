@@ -253,6 +253,20 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             catch { /* device may already be stopped */ }
         }
 
+        /// <summary>Build up the start-up cushion again before playing on. Used
+        /// when a new channel starts: the server sends it at about normal speed,
+        /// so without a cushion the sound would stutter. Call after
+        /// <see cref="ClearBuffer"/>; released like the start-up pre-roll.</summary>
+        public void RestartPreroll() {
+            lock (_gate) {
+                if (_disposed || _holding) return;
+                _holdQueue = new Queue<byte[]>();
+                _heldBytes = 0;
+                _holdWall.Reset();
+                _holding = true;
+            }
+        }
+
         /// <summary>
         /// Discard any buffered-but-unplayed PCM. Used on seek / trick-play
         /// exit: the server re-streams FROM the new point, so the audio we'd
@@ -275,6 +289,8 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // (see _bytesDiscarded).
                 try { Interlocked.Add(ref _bytesDiscarded, _provider.BufferedBytes); } catch { }
                 try { _provider.ClearBuffer(); } catch { }
+                // Audio still waiting in the pre-roll belongs to the old position too.
+                if (_holding) { _holdQueue?.Clear(); _heldBytes = 0; _holdWall.Reset(); }
                 // Re-seed the content-gap tracker: the next segment's pts jump
                 // (seek / trick-play exit) is a legitimate discontinuity, not
                 // missing content — it must not trigger a silence fill.

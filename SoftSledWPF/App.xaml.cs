@@ -178,6 +178,8 @@ namespace SoftSledWPF {
 
             try { AppLog?.LogInfo("[app] OnStartup completed — entering main message loop"); } catch { }
 
+            SoftSled.Components.AudioVisual.Utilities.FfmpegRuntime.PreloadInBackground(AppLog);
+
             base.OnStartup(e);
         }
 

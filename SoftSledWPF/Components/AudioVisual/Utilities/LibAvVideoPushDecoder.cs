@@ -41,13 +41,11 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         private long _frameCounter; // fallback PTS source when the wire carries none
 
         // Decode backpressure. Returns true while the pacer already holds enough
-        // decoded video (>= its BackpressureTargetMs, which tracks the pacer's
-        // offset-dependent drop cap). The worker then holds coded MAUs in the
+        // decoded video (>= its BackpressureTargetMs). The worker then holds coded MAUs in the
         // (deep) input queue instead of decoding — so we decode at the pacer's
-        // (audio-slaved) drain rate, not the server's bursty delivery. Using the
-        // pacer's dynamic target (not a fixed ms) is essential: a fixed high-water
-        // above maxBuffer never engages for small offsets, so the burst overflows
-        // and video freezes. Null → no backpressure.
+        // (audio-slaved) drain rate, not the server's bursty delivery. The target
+        // must stay below the pacer's drop cap, or the burst overflows it and
+        // video freezes. Null → no backpressure.
         public Func<bool> ShouldBackpressure { get; set; }
 
         private AVCodecContext* _ctx;

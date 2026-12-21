@@ -1,6 +1,9 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Threading;
+using FFmpeg.AutoGen;
+using SoftSled.Components.Diagnostics;
 
 namespace SoftSled.Components.AudioVisual.Utilities {
 
@@ -17,6 +20,25 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             string baseDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             string arch = Environment.Is64BitProcess ? "x64" : "x86";
             return Path.Combine(baseDir, "Tools", "ffmpeg", arch);
+        }
+
+        /// <summary>Load the deinterlacing library in the background at startup.
+        /// FFmpeg.AutoGen otherwise loads it when the first MPEG-2 picture is
+        /// decoded, and that load has been seen to stall for 1-3s mid-playback,
+        /// holding the picture back. Failure is harmless: it is then loaded on
+        /// first use as before.</summary>
+        public static void PreloadInBackground(Logger log) {
+            var t = new Thread(() => {
+                try {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    ffmpeg.RootPath = NativeDir();
+                    ffmpeg.avfilter_version();
+                    log?.LogInfo($"[ffmpeg] deinterlacer library preloaded in {sw.ElapsedMilliseconds}ms");
+                } catch (Exception ex) {
+                    try { log?.LogError($"[ffmpeg] preload failed (will load on first use): {ex.Message}"); } catch { }
+                }
+            }) { IsBackground = true, Name = "FfmpegPreload" };
+            t.Start();
         }
     }
 }

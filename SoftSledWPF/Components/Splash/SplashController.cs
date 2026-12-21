@@ -916,9 +916,9 @@ namespace SoftSled.Components.Splash {
         private void RaiseSurfaceScreenRectChanged() {
             var handler = SurfaceScreenRectChanged;
             if (handler == null) return;
-            // Snapshot once and broadcast the same rect for every
-            // surface handle currently registered. Subscribers know to
-            // filter by the surface ID they care about.
+            // Every surface gets the same rect and the subscriber re-resolves its
+            // own surface whatever the ID, so one notification is enough. One per
+            // surface repeated the same layout ~900 times per window resize.
             Rect host = _host == null
                         ? Rect.Empty
                         : new Rect(0, 0, _host.ActualWidth, _host.ActualHeight);
@@ -927,6 +927,7 @@ namespace SoftSled.Components.Splash {
                 catch (Exception ex) {
                     _logger?.LogError($"[splash] SurfaceScreenRectChanged subscriber threw: {ex.Message}");
                 }
+                break;
             }
         }
 

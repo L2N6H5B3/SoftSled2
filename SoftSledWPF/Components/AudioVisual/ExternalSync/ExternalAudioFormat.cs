@@ -18,6 +18,10 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         /// <c>"VND.MS.WM-MPA"</c>, <c>"X-WMF-PF"</c>.</summary>
         public string WireCodec { get; set; }
 
+        /// <summary>RTP timestamp clock from the SDP rtpmap (Hz), e.g. 1000 for
+        /// X-WMF-PF, 90000 for MPA, 48000 for AC3. 0 if unknown.</summary>
+        public int ClockHz { get; set; }
+
         /// <summary>MPEG audio layer from the SDP fmtp
         /// <c>layer=N</c> attribute (1, 2, or 3). 0 if not
         /// present. Used to pick between <c>AV_CODEC_ID_MP1/2/3</c>
