@@ -38,6 +38,11 @@ namespace SoftSled.Components.VirtualChannel {
         /// Never true on a guess: ignoring a real skip is worse than an extra
         /// seek.</summary>
         public bool IsSamePlace(long startMs, long clockMs) =>
-            !_uncertain && System.Math.Abs(startMs - Current(clockMs)) <= SamePlaceToleranceMs;
+            IsSamePlace(startMs, clockMs, SamePlaceToleranceMs);
+
+        /// <summary>As above, with a tolerance of its own (music uses a much
+        /// smaller one, as its positions are exact).</summary>
+        public bool IsSamePlace(long startMs, long clockMs, long toleranceMs) =>
+            !_uncertain && System.Math.Abs(startMs - Current(clockMs)) <= toleranceMs;
     }
 }

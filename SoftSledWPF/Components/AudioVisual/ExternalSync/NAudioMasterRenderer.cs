@@ -101,6 +101,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         // through that much underrun silence and drag slaved video ahead.
         private long _bytesDiscarded;
         private long _segmentStartMasterMs = -1; // see ClearBuffer / SegmentStartMasterMs
+        private long _contentAtClearMs;          // see ContentAtClearMs
         // Sync-epoch gate (see WritePcm). PCM whose SOURCE PACKET was submitted
         // under an epoch below this is stale pre-seek audio and is dropped.
         private long _acceptEpoch;
@@ -329,6 +330,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // next write, so both agree again from this segment onward.
                 _authoredBytes = Interlocked.Read(ref _bytesWritten)
                                - Interlocked.Read(ref _bytesDiscarded);
+                Interlocked.Exchange(ref _contentAtClearMs, abps > 0 ? _authoredBytes * 1000L / abps : 0L);
             }
         }
 
@@ -336,6 +338,14 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         /// recent <see cref="ClearBuffer"/> starts playing (see there). -1 until
         /// the first ClearBuffer.</summary>
         public long SegmentStartMasterMs => Interlocked.Read(ref _segmentStartMasterMs);
+
+        /// <summary>Master-clock ms at which the first sample written after the
+        /// most recent <see cref="ClearBuffer"/> is HEARD. Later than
+        /// <see cref="SegmentStartMasterMs"/> by what the device had already
+        /// taken in at that moment (about its latency), which still plays out
+        /// first. Used to report the position in music, where two rooms playing
+        /// the same song would hear that difference.</summary>
+        public long ContentAtClearMs => Interlocked.Read(ref _contentAtClearMs);
 
         public PlaybackState PlaybackState => _disposed ? PlaybackState.Stopped : _device.PlaybackState;
 
