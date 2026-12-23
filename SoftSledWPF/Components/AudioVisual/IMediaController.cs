@@ -29,8 +29,21 @@ namespace SoftSled.Components.AudioVisual {
 
         /// <summary>Total duration if known, <c>null</c> for live / unbounded
         /// streams. WMC's recorded-TV path advertises <c>a=range:npt=0-</c>
-        /// (unbounded) so this is typically null there.</summary>
+        /// (unbounded) so this is typically null there. In practice only
+        /// MUSIC has one: WMC treats media without a length as something it
+        /// can't seek in, and holds on to the seek without a word.</summary>
         TimeSpan? Duration { get; }
+
+        /// <summary>Wait, briefly, until the server has described the media, so
+        /// that <see cref="Duration"/> is known. WMC asks for the length once,
+        /// right after OpenMedia and before the description has arrived.</summary>
+        void WaitUntilDescribed(int timeoutMs);
+
+        /// <summary>The <see cref="Position"/> at which the first sample after
+        /// the latest seek is heard. <see cref="Position"/> counts what has
+        /// been played since the media was opened and carries on across a seek,
+        /// so this is what a new position has to be counted from.</summary>
+        TimeSpan SeekedAt { get; }
 
         /// <summary>True if FFME currently has a media session open. False
         /// before <c>Media.Open</c> succeeds or after <c>Media.Close</c>.</summary>

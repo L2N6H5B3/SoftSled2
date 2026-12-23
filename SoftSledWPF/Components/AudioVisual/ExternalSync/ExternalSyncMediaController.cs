@@ -1243,7 +1243,11 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             }
         }
 
-        public TimeSpan? Duration => null;
+        public TimeSpan? Duration => _rtsp?.MusicDuration;
+
+        public void WaitUntilDescribed(int timeoutMs) => _rtsp?.WaitUntilDescribed(timeoutMs);
+
+        public TimeSpan SeekedAt => TimeSpan.FromMilliseconds(_renderer?.ContentAtClearMs ?? 0L);
 
         public bool IsOpen => _isOpen && _renderer != null;
 
@@ -1366,7 +1370,13 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 // recovers. At open/resume there's nothing to pause; just PLAY
                 // with the start position (the server seeks on the initial PLAY).
                 if (_isOpen) {
-                    _rtsp?.Pause();
+                    // Not when the server is ALREADY paused (WMC pauses before
+                    // replaying a song from the start): a second PAUSE is
+                    // refused with 400, and that refused PAUSE got sent again
+                    // just after our PLAY, pausing the server once more and
+                    // leaving silence. The earlier PAUSE already armed
+                    // RTSPClient's resume flag, so the PLAY below still goes out.
+                    if (!_paused) _rtsp?.Pause();
                     // Freeze the audio device clock too, so ReBaselineSync's
                     // ClearBuffer captures a CLEAN segment-start (the frozen
                     // playhead). Without this the still-playing device outputs

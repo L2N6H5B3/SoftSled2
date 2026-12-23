@@ -682,6 +682,45 @@ namespace SoftSled.Components.RTSP {
 
         #region Main Methods ##################################################
 
+        /// <summary>Length of the media, when it is AUDIO ONLY and the server
+        /// says where it ends (<c>a=range:npt=0-200.568</c>). Null for TV, video
+        /// and anything open-ended. Known once DESCRIBE has been answered.</summary>
+        public TimeSpan? MusicDuration { get; private set; }
+
+        private readonly System.Threading.ManualResetEventSlim _described =
+            new System.Threading.ManualResetEventSlim(false);
+
+        /// <summary>Wait until DESCRIBE has been answered (or the session has
+        /// ended), but no longer than <paramref name="timeoutMs"/>.</summary>
+        public bool WaitUntilDescribed(int timeoutMs) => _described.Wait(timeoutMs);
+
+        /// <summary>The length from the SDP, or null unless it is audio only
+        /// with a range that has an end.</summary>
+        internal static TimeSpan? MusicDurationFrom(Rtsp.Sdp.SdpFile sdp) {
+            bool audio = false;
+            foreach (Rtsp.Sdp.Media media in sdp.Medias) {
+                if (media.MediaType == Rtsp.Sdp.Media.MediaTypes.video) return null;
+                if (media.MediaType == Rtsp.Sdp.Media.MediaTypes.audio) audio = true;
+            }
+            if (!audio) return null;
+            foreach (Rtsp.Sdp.Attribute attrib in sdp.Attributs) {
+                if (attrib.Key != "range" || attrib.Value == null) continue;
+                string range = attrib.Value.Trim();
+                if (!range.StartsWith("npt=", StringComparison.OrdinalIgnoreCase)) continue;
+                string[] ends = range.Substring(4).Split('-');
+                double from, to;
+                if (ends.Length == 2 &&
+                    double.TryParse(ends[0], System.Globalization.NumberStyles.AllowDecimalPoint,
+                        System.Globalization.CultureInfo.InvariantCulture, out from) &&
+                    double.TryParse(ends[1], System.Globalization.NumberStyles.AllowDecimalPoint,
+                        System.Globalization.CultureInfo.InvariantCulture, out to) &&
+                    to > from && to < 7 * 24 * 3600) {
+                    return TimeSpan.FromMilliseconds(Math.Round(to * 1000));
+                }
+            }
+            return null;
+        }
+
         public void Connect(string url, RTP_TRANSPORT rtp_transport, MEDIA_REQUEST media_request = MEDIA_REQUEST.VIDEO_AND_AUDIO) {
 
             Rtsp.RtspUtils.RegisterUri();
@@ -1237,6 +1276,7 @@ namespace SoftSled.Components.RTSP {
             // expected (user requested teardown) and don't escalate it
             // to a Disconnected event.
             _stopRequested = true;
+            _described.Set();   // nobody need wait for a length any more
 
             if (rtsp_client != null) {
                 // Send TEARDOWN
@@ -2699,6 +2739,7 @@ namespace SoftSled.Components.RTSP {
                 // Got a reply for DESCRIBE
                 if (message.IsOk == false) {
                     Debug.WriteLine("Got Error in DESCRIBE Reply " + message.ReturnCode + " " + message.ReturnMessage);
+                    _described.Set();
                     return;
                 }
                 LogTiming("DESCRIBE response received");
@@ -2731,6 +2772,9 @@ namespace SoftSled.Components.RTSP {
                         }
                     }
                 }
+
+                try { MusicDuration = MusicDurationFrom(sdp_data); }
+                finally { _described.Set(); }
 
                 // RTP and RTCP 'channels' are used in TCP Interleaved mode (RTP over RTSP)
                 // These are the channels we request. The camera confirms the channel in the SETUP Reply.

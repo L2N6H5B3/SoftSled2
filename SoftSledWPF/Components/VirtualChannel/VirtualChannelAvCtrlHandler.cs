@@ -228,6 +228,9 @@ namespace SoftSled.Components.VirtualChannel {
         // GetPosition just returns whatever the controller reports.
         private const long StartTimeSentinelResume = unchecked((long)0xFFFFFFFFFFFFFFFFUL);
 
+        private const long MusicSeekMinMs = 20;     // music: a smaller skip than this isn't worth the gap
+        private const long MusicRestartMs = 2000;   // music: Start(0) beyond this is "from the beginning", not the opening Start repeated
+
         private static Guid RegisterTransmitterServiceClassID = new Guid("b707af79-ca99-42d1-8c60-469fe112001e");
         private static Guid RegisterTransmitterServiceServiceID = new Guid("acb96f70-e61f-45cb-9745-86c47dcbb156");
 
@@ -502,6 +505,13 @@ namespace SoftSled.Components.VirtualChannel {
                         // server can interpret it as a pause/restart and
                         // never start the stream. We therefore only treat a
                         // *non-zero* StartTime as a real seek request.
+                        //
+                        // Music (audio with a known length) is different: the
+                        // positions are exact, because other rooms may be
+                        // playing the same song, and back to 0 mid-song is a
+                        // real request to start again.
+                        bool isMusic = false;
+                        try { isMusic = _mediaController?.Duration != null; } catch { }
                         bool isExplicitSeek = (StartPayloadStartTime != StartTimeSentinelResume) && (StartPayloadStartTime > 0);
 
                         // Compare against where we are BEFORE recording the new
@@ -509,9 +519,22 @@ namespace SoftSled.Components.VirtualChannel {
                         // every real seek would be dropped as a heartbeat.
                         long clockMs = PlayedClockMs();
                         long currentPlaybackMs = _position.Current(clockMs);
-                        bool isSamePlace = _position.IsSamePlace(StartPayloadStartTime, clockMs);
-                        if (StartPayloadStartTime != StartTimeSentinelResume)
-                            _position.StartedAt(StartPayloadStartTime, clockMs);
+
+                        bool musicIsOpen = false;
+                        try { musicIsOpen = isMusic && _mediaController.IsOpen; } catch { }
+                        bool isSamePlace;
+                        if (musicIsOpen) {
+                            // Music keeps exact positions, so the position only moves
+                            // on a real seek (below, anchored at the moment the new
+                            // audio is heard), never on a heartbeat or a resume. Back
+                            // to 0 well into the song is a request to start again.
+                            if (StartPayloadStartTime == 0 && currentPlaybackMs > MusicRestartMs) isExplicitSeek = true;
+                            isSamePlace = _position.IsSamePlace(StartPayloadStartTime, clockMs, MusicSeekMinMs);
+                        } else {
+                            isSamePlace = _position.IsSamePlace(StartPayloadStartTime, clockMs);
+                            if (StartPayloadStartTime != StartTimeSentinelResume)
+                                _position.StartedAt(StartPayloadStartTime, clockMs);
+                        }
 
                         // Decode the WMC PlayRate. NOTE: the wire encoding
                         // is not 100% nailed down from existing captures —
@@ -566,7 +589,7 @@ namespace SoftSled.Components.VirtualChannel {
                             if (isSamePlace) {
                                 m_logger?.LogInfo(
                                     $"AVCTRL: Start StartTime={StartPayloadStartTime}ms within " +
-                                    $"±2s of current {currentPlaybackMs}ms — treating " +
+                                    $"{(musicIsOpen ? $"±{MusicSeekMinMs}ms" : "±2s")} of current {currentPlaybackMs}ms — treating " +
                                     $"as position heartbeat, NOT issuing seek");
                             } else {
                                 m_logger?.LogInfo(
@@ -574,6 +597,8 @@ namespace SoftSled.Components.VirtualChannel {
                                 try {
                                     _ = _mediaController?.SeekAsync(
                                             TimeSpan.FromMilliseconds(StartPayloadStartTime));
+                                    if (musicIsOpen)
+                                        _position.StartedAt(StartPayloadStartTime, (long)_mediaController.SeekedAt.TotalMilliseconds);
                                 } catch (Exception ex) {
                                     m_logger?.LogError($"AVCTRL: SeekAsync failed: {ex.Message}");
                                 }
@@ -697,6 +722,11 @@ namespace SoftSled.Components.VirtualChannel {
                     }
                     // GetDuration Request
                     else if (dispatchFunctionHandle == 5) {
+
+                        // Asked once, for music, while the server's description
+                        // of the song is still on its way (20-100 ms). Answering
+                        // 0 makes WMC treat the song as one it can't seek in.
+                        try { _mediaController?.WaitUntilDescribed(1500); } catch { }
 
                         long mediaDurationMs = 0;
                         TimeSpan? mediaDuration = _mediaController?.Duration;
