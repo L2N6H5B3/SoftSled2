@@ -2689,9 +2689,17 @@ namespace SoftSled.Components.RTSP {
             }
 
             if (message.IsOk == false) {
+                // Don't send the request again. Resending a refused request
+                // gets the same refusal, and each refusal triggered another
+                // resend: a second PAUSE while already paused (400) was sent
+                // about 2,000 times in 10 s, and a resent PAUSE that landed
+                // after a PLAY paused the server again. Log it instead.
+                string method = message.OriginalRequest?.RequestTyped.ToString() ?? "(unknown)";
                 System.Diagnostics.Debug.WriteLine("Got Error in RTSP Reply " + message.ReturnCode + " " + message.ReturnMessage);
-                RtspMessage resend_message = message.OriginalRequest.Clone() as RtspMessage;
-                rtsp_client.SendMessage(resend_message);
+                try { m_logger?.LogInfo($"[rtsp] server refused {method}: {message.ReturnCode} {message.ReturnMessage} — not resending"); } catch { }
+                // A refused DESCRIBE never reaches its own handler below, so
+                // release anyone waiting for the media's length here.
+                if (message.OriginalRequest is RtspRequestDescribe) _described.Set();
                 return;
             }
 
