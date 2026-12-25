@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SoftSledWPF", "SoftSledWPF\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HostSetup", "HostSetup\HostSetup.csproj", "{7AA98A97-915C-47A4-87B1-58ABBFE17E9B}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HostRelay", "HostRelay\HostRelay.csproj", "{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -55,6 +57,18 @@ Global
 		{7AA98A97-915C-47A4-87B1-58ABBFE17E9B}.Release|x64.Build.0 = Release|Any CPU
 		{7AA98A97-915C-47A4-87B1-58ABBFE17E9B}.Release|x86.ActiveCfg = Release|Any CPU
 		{7AA98A97-915C-47A4-87B1-58ABBFE17E9B}.Release|x86.Build.0 = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|x64.Build.0 = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Debug|x86.Build.0 = Debug|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|x64.ActiveCfg = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|x64.Build.0 = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|x86.ActiveCfg = Release|Any CPU
+		{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -363,6 +363,10 @@
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Enable Intense animations"
                                       Click="OnConfigChanged"/>
+                            <CheckBox x:Name="ChkUseRelay"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="Use the SoftSled relay if available"
+                                      Click="OnConfigChanged"/>
                             <TextBlock Style="{StaticResource WmcSectionHeaderStyle}" Text="DISPLAY" Margin="0,0,0,12"/>
                             <CheckBox x:Name="ChkOverscan"
                                       Style="{StaticResource WmcCheckBoxStyle}"

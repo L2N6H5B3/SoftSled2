@@ -1577,7 +1577,7 @@ namespace SoftSledWPF.Components.Shell {
             }));
         }
 
-        private void Connect(SoftSledConfig currConfig) {
+        private async void Connect(SoftSledConfig currConfig) {
             try {
                 // Confirm the machine has at least one IPv4 adapter, same
                 // safety net the previous FullScreenWindow had.
@@ -1602,11 +1602,16 @@ namespace SoftSledWPF.Components.Shell {
             m_device = new ExtenderDevice(m_logger);
             m_device.Start();
 
-            const ushort port = 3390;
-            const bool isMcxPort = (port == 3391);
+            ushort port = RelayFinder.DirectPort;
+            if (currConfig.UseRelay) {
+                var client = freeRdpClient;
+                port = await RelayFinder.ChoosePortAsync(currConfig.RdpLoginHost, m_logger.LogInfo);
+                // The session may have been closed, or restarted, while we waited.
+                if (!_started || client != freeRdpClient) return;
+            }
 
-            freeRdpClient.SetDecodeEnabled(!isMcxPort);
-            m_logger.LogInfo($"FreeRDP: graphics decoding {(isMcxPort ? "DISABLED (MCX)" : "ENABLED")}");
+            freeRdpClient.SetDecodeEnabled(true);
+            m_logger.LogInfo("FreeRDP: graphics decoding ENABLED");
             // Resolution is picked from the Video sub-page in settings.
             // Falling back to 1920x1200 keeps behaviour identical to the
             // pre-picker default for config files written before the
