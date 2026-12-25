@@ -50,6 +50,7 @@
     </Compile>
     <Compile Include="HostFileAccess.cs" />
     <Compile Include="Mcx2ProvPatcher.cs" />
+    <Compile Include="RelayActions.cs" />
     <Compile Include="SetupActions.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
@@ -60,6 +61,19 @@
     <!-- Only the CA cert is embedded. Mcx2Prov.exe is patched in place on
          the host (Mcx2ProvPatcher), so no Microsoft binary is shipped. -->
     <EmbeddedResource Include="Resources\softsled_ca.cer" />
+    <!-- The relay service's program, built just before this project. -->
+    <EmbeddedResource Include="..\HostRelay\bin\$(Configuration)\SoftSledRelay.exe">
+      <LogicalName>SoftSledRelay.exe</LogicalName>
+      <Visible>false</Visible>
+    </EmbeddedResource>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Build order only; nothing in it is referenced. -->
+    <ProjectReference Include="..\HostRelay\HostRelay.csproj">
+      <Project>{5B0E3C52-6C0B-4C0E-9F0C-3A2A6E1D7F41}</Project>
+      <Name>HostRelay</Name>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

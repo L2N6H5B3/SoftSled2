@@ -243,6 +243,7 @@
     <Compile Include="Components\AudioVisual\WmrptVideoDepacketizer.cs" />
     <Compile Include="Components\Communication\DSLRCommunication.cs" />
     <Compile Include="Components\Communication\FreeRdpClient.cs" />
+    <Compile Include="Components\Communication\RelayFinder.cs" />
     <Compile Include="Components\Communication\DataReceived.cs" />
     <Compile Include="Components\Communication\SoftSledNative.cs" />
     <Compile Include="Components\Configuration\SoftSledConfig.cs" />

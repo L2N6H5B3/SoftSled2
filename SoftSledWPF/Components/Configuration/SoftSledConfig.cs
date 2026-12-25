@@ -18,6 +18,9 @@ namespace SoftSled.Components.Configuration {
         public string RdpLoginPassword = "";
         public bool EnableRemoteRendering = true;
         public bool EnableOverscanMargin = false;
+        // Connect through the SoftSled relay when the WMC PC has one (installed
+        // by Host Setup); falls back to the normal connection. See RelayFinder.
+        public bool UseRelay = true;
         public bool Enable2DAnimations = true;
         // When true (default) video is composited on the GPU via a
         // Direct3D9Ex-backed D3DImage (D3DImagePresenter). When false, video

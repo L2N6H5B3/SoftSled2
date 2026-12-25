@@ -296,7 +296,7 @@ namespace SoftSled.HostSetup {
             return new X509Certificate2(GetResourceBytes(CaCertResource));  // DER .cer
         }
 
-        private static byte[] GetResourceBytes(string suffix) {
+        internal static byte[] GetResourceBytes(string suffix) {
             using (var s = GetResourceStream(suffix))
             using (var ms = new MemoryStream()) {
                 s.CopyTo(ms);
