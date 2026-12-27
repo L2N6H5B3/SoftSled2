@@ -225,6 +225,12 @@ namespace SoftSledWPF.Components.Shell {
             Key k = (e.Key == Key.System) ? e.SystemKey : e.Key;
             if (k == Key.None) return false;
 
+            // Windows changes its volume itself; WMC would only show a wrong level.
+            if (IsVolumeKey(k)) {
+                if (!release) OnVolumeKey();
+                return true;
+            }
+
             // Media Playback Mode: while actually watching (full-screen, no UI over
             // the centre), remap nav buttons to transport controls and swallow the
             // raw key so WMC never sees it. The IsMediaFocused() pixel read only
@@ -777,6 +783,7 @@ namespace SoftSledWPF.Components.Shell {
                 }));
 
             McxSessHandler.StatusChanged += McxSessHandler_StatusChanged;
+            StartVolume();
 
             SoftSledConfig config = SoftSledConfigManager.ReadConfig();
             // Snapshot the mouse-input preference at session start. The
@@ -813,6 +820,7 @@ namespace SoftSledWPF.Components.Shell {
             // the visual tree is torn down — DispatcherTimer-style leaks
             // here will keep the page alive past navigation.
             HideConnectingOverlay();
+            StopVolume();
 
             // Stop media playback + the RTSP session FIRST — before the RDP
             // teardown below, whose native FreeRDP dispose can block (worker-

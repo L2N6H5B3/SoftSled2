@@ -44,6 +44,8 @@ namespace SoftSled.Components.Configuration {
         public BootStartMode BootStartMode = BootStartMode.Off;
         public bool EnableHdContent = true;
         public bool EnableUiSounds = true;
+        // Show SoftSled's Media Center-style volume bar in a session. Off: only Windows' own.
+        public bool OnScreenVolumeOverride = true;
         public bool EnablePopups   = true;
         public bool EnableToolbar  = true;
         public bool EnableMouseInput = true;

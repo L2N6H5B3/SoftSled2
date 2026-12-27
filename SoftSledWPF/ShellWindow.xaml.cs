@@ -322,7 +322,7 @@ namespace SoftSledWPF {
                     }
                     if (_remote.TryGetCommand(kb, out int kcmd)) {
                         _logger?.LogInfo($"[remote-kbd] key {mk} (kb=0x{kb:X}) → RemoteCmd[{kcmd}]");
-                        OnRemoteCommand(kcmd); e.Handled = true; return;
+                        OnRemoteCommand(kcmd, kb); e.Handled = true; return;
                     }
                     _logger?.LogInfo($"[remote-kbd] key {mk} (kb=0x{kb:X}) → no mapping (default handling)");
                 }
@@ -725,7 +725,7 @@ namespace SoftSledWPF {
         /// WM_INPUT hook fires there). In a live session, forward the command to
         /// WMC over RDP. When idle, the Green Start button opens SoftSled into the
         /// extender session (other buttons do nothing until a session is up).</summary>
-        private void OnRemoteCommand(int cmdId) {
+        private void OnRemoteCommand(int cmdId, int usageKey) {
             // A launched app is in front: remote input (Raw Input INPUTSINK)
             // must not drive Media Center behind it. Green brings SoftSled back.
             if (AppLauncher != null && AppLauncher.IsHidingSoftSled) {
@@ -750,7 +750,7 @@ namespace SoftSledWPF {
                 return;
             }
             if (CurrentPage is ExtenderSessionControl session) {
-                session.SendRemoteCommandToWmc(cmdId);
+                if (!session.TryHandleVolumeCommand(cmdId, usageKey)) session.SendRemoteCommandToWmc(cmdId);
             }
         }
 

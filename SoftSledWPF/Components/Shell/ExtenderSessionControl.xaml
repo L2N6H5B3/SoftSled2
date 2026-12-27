@@ -4,6 +4,7 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:splash="clr-namespace:SoftSled.Components.Splash"
+             xmlns:shell="clr-namespace:SoftSledWPF.Components.Shell"
              mc:Ignorable="d"
              Focusable="True"
              Background="Black"
@@ -75,6 +76,9 @@
              hits — null background = no hit-test. -->
         <Border x:Name="MouseInputLayer"
                 Background="Transparent"/>
+
+        <!-- SoftSled's volume display (the PC's level), over everything WMC draws. -->
+        <shell:VolumeOverlay x:Name="volumeOverlay"/>
 
         <!-- Connecting status overlay. Shown from Start() until either
              FreeRDP transitions to Active or the splash overlay first
