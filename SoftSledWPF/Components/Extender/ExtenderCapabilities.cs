@@ -130,8 +130,10 @@ namespace SoftSled.Components.Extender {
 
             #region UI ########################################################
 
-            Capabilities.Add(new DeviceCapability("MUT", "Is mute ui allowed?", "UI", true));
-            Capabilities.Add(new DeviceCapability("VOL", "Is volume UI allowed?", "UI", true));
+            // Off: on an extender WMC's volume display always shows half (25 of 50).
+            // SoftSled shows its own (VolumeOverlay).
+            Capabilities.Add(new DeviceCapability("MUT", "Is mute ui allowed?", "UI", false));
+            Capabilities.Add(new DeviceCapability("VOL", "Is volume UI allowed?", "UI", false));
             Capabilities.Add(new DeviceCapability("POP", "Are Pop ups allowed?", "UI", config.EnablePopups));
             Capabilities.Add(new DeviceCapability("SOU", "Is UI sound supported?", "UI", config.EnableUiSounds));
             Capabilities.Add(new DeviceCapability("TBA", "Is a Toolbar allowed?", "UI", config.EnableToolbar));

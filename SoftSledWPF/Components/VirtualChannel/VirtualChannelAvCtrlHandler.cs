@@ -22,6 +22,13 @@ namespace SoftSled.Components.VirtualChannel {
         public event Action VideoPipelineClosed;
 
         /// <summary>
+        /// WMC sent its mute state. The second value is true for the one it
+        /// sends when a player opens, which repeats the state it already had.
+        /// </summary>
+        public event Action<bool, bool> WmcMuteReceived;
+        private bool _muteSeenSinceOpen;
+
+        /// <summary>
         /// Fired when DMCT OpenMedia arrives, carrying the integer Surface
         /// ID from the request payload. In GDI mode the host can ignore
         /// the value (single surface); in RUI mode it's used to look the
@@ -300,6 +307,7 @@ namespace SoftSled.Components.VirtualChannel {
                             // DSPA ClassID
                             case "077bfd3a-7028-4913-bd14-53963dc37754":
                                 DSPAServiceHandle = createServiceServiceHandle;
+                                _muteSeenSinceOpen = false;
                                 m_logger?.LogDebug($"AVCTRL: CreateService DSPA ({DSPAServiceHandle})");
                                 break;
                             // DRMRI ClassID
@@ -943,11 +951,8 @@ namespace SoftSled.Components.VirtualChannel {
 
                                 m_logger?.LogDebug($"AVCTRL: CurrentVolume ({currentVolume})");
 
-                                // If the Volume is greater than 0
-                                if (currentVolume > 0) {
-                                    m_logger?.LogDebug($"AVCTRL: CurrentVolume Div ({(currentVolume / 100)})");
-                                    sendVolume = (int)Math.Floor((65535 / (currentVolume / 100)) / 100);
-                                }
+                                // 0-100 to MS-DSPA's 0-65535
+                                if (currentVolume > 0) sendVolume = (int)Math.Round(currentVolume * 65535 / 100);
 
                                 m_logger?.LogDebug($"AVCTRL: SendVolume ({sendVolume})");
 
@@ -998,11 +1003,9 @@ namespace SoftSled.Components.VirtualChannel {
                         switch (SetDWORDPropertyPayloadPropertyName) {
                             case "IsMuted":
 
-                                if (SetDWORDPropertyPayloadPropertyValue == 1) {
-                                    //SystemAudio.WindowsSystemAudio.SetMute(true);
-                                } else {
-                                    //SystemAudio.WindowsSystemAudio.SetMute(false);
-                                }
+                                bool muteOnOpen = !_muteSeenSinceOpen;
+                                _muteSeenSinceOpen = true;
+                                WmcMuteReceived?.Invoke(SetDWORDPropertyPayloadPropertyValue == 1, muteOnOpen);
 
                                 // Initialise SetDWORDProperty Response
                                 byte[] response = DSLRCommunication.SetDWORDPropertyResponse(
@@ -1020,7 +1023,8 @@ namespace SoftSled.Components.VirtualChannel {
                                 int setVolume = (int)Math.Floor((SetDWORDPropertyPayloadPropertyValue / 65535.00) * 100);
 
                                 m_logger?.LogDebug($"AVCTRL: SetVolume ({setVolume})");
-                                //SystemAudio.WindowsSystemAudio.SetVolume(setVolume);
+                                // Not applied: WMC has no real level for an extender (its mixer
+                                // is fixed at half), so it must never move the PC's volume.
 
                                 // Initialise SetDWORDProperty Response
                                 byte[] volumeResponse = DSLRCommunication.SetDWORDPropertyResponse(

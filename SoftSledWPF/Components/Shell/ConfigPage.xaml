@@ -430,6 +430,13 @@
                                         Content="+50ms" MinWidth="90"
                                         Click="BtnAudioSyncPlusBig_Click"/>
                             </StackPanel>
+
+                            <TextBlock Style="{StaticResource WmcSectionHeaderStyle}" Text="VOLUME" Margin="0,36,0,12"/>
+                            <CheckBox x:Name="ChkVolumeOverride"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="On-screen volume override"
+                                      ToolTip="Show Media Center's volume bar with the PC's real level while connected. The volume buttons change the Windows volume either way."
+                                      Click="OnConfigChanged"/>
                         </StackPanel>
                     </ScrollViewer>
                 </Grid>

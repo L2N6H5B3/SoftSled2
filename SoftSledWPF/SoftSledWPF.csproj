@@ -231,6 +231,7 @@
     <Compile Include="Components\AudioVisual\FormatStructures\VIDEOINFOHEADER.cs" />
     <Compile Include="Components\AudioVisual\FormatStructures\VIDEOINFOHEADER2.cs" />
     <Compile Include="Components\AudioVisual\FormatStructures\WAVEFORMATEX.cs" />
+    <Compile Include="Components\AudioVisual\SystemVolume.cs" />
     <Compile Include="Components\AudioVisual\WindowsSystemAudio.cs" />
     <Compile Include="Components\AudioVisual\WmrptAudioDepacketizer.cs" />
     <Compile Include="Components\AudioVisual\WmcFastpathAudioPlayer.cs" />
@@ -358,6 +359,10 @@
       <DependentUpon>PairingPage.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
+    <Compile Include="Components\Shell\VolumeOverlay.cs" />
+    <Compile Include="Components\Shell\ExtenderSessionControl.Volume.cs">
+      <DependentUpon>ExtenderSessionControl.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Components\Shell\ExtenderSessionControl.xaml.cs">
       <DependentUpon>ExtenderSessionControl.xaml</DependentUpon>
       <SubType>Code</SubType>
@@ -450,6 +455,11 @@
     </Resource>
     <Resource Include="Resources\icon\wmc.ico" />
     <Resource Include="Resources\image\wmc-background.jpg" />
+    <Resource Include="Resources\image\volume\overlays.outline.png" />
+    <Resource Include="Resources\image\volume\overlays.background.dark.png" />
+    <Resource Include="Resources\image\volume\overlays.volume.bar.off.png" />
+    <Resource Include="Resources\image\volume\overlays.volume.bar.on.png" />
+    <Resource Include="Resources\image\volume\overlays.volume.mute.png" />
     <None Include="Resources\wmc-background.jpg" />
     <Content Include="native\x86\freerdp-client3.dll" />
     <Content Include="native\x86\freerdp3.dll" />

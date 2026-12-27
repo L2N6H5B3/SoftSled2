@@ -138,6 +138,13 @@ namespace SoftSled.Components.Input {
         public static RemoteCommandDef FindByKey(string key)
             => Defs.FirstOrDefault(d => d.Key == key);
 
+        /// <summary>True for the standard volume up / down / mute buttons (remote or
+        /// keyboard), which Windows acts on itself.</summary>
+        public static bool IsWindowsVolumeButton(int usageKey) =>
+            usageKey == UsageKey(REPORT_CONSUMER, 0x00E9) || usageKey == UsageKey(REPORT_CONSUMER, 0x00EA) ||
+            usageKey == UsageKey(REPORT_CONSUMER, 0x00E2) || usageKey == KeyboardUsageKey((int)Key.VolumeUp) ||
+            usageKey == KeyboardUsageKey((int)Key.VolumeDown) || usageKey == KeyboardUsageKey((int)Key.VolumeMute);
+
         // ---- Binding resolution against a config -----------------------
 
         /// <summary>

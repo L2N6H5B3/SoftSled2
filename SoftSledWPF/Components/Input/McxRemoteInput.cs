@@ -40,8 +40,9 @@ namespace SoftSled.Components.Input {
 
         /// <summary>Invoked (on the UI thread) with the WMC RemoteCommand id when a
         /// MAPPED remote button is pressed. The host decides what to do with it
-        /// (forward to WMC over RDP in a session; Green-start when idle).</summary>
-        public Action<int> RemoteCommand;
+        /// (forward to WMC over RDP in a session; Green-start when idle). The second
+        /// value is the usage key of the button that was pressed.</summary>
+        public Action<int, int> RemoteCommand;
 
         /// <summary>Invoked (UI thread) with PS/2 Set-1 scan codes for buttons WMC
         /// does NOT bind in its table — forwarded directly as the built-in WMC
@@ -349,7 +350,7 @@ namespace SoftSled.Components.Input {
                         catch (Exception ex) { _log?.LogError("[mcx-remote] RemoteKeyChord handler threw: " + ex.Message); }
                     } else if (_usageToCmd.TryGetValue(key, out int cmdId)) {
                         _log?.LogInfo($"[mcx-remote] btn report=0x{reportId:X2} usage=0x{usage:X4} → RemoteCmd[{cmdId}]");
-                        try { RemoteCommand?.Invoke(cmdId); }
+                        try { RemoteCommand?.Invoke(cmdId, key); }
                         catch (Exception ex) { _log?.LogError("[mcx-remote] RemoteCommand handler threw: " + ex.Message); }
                     } else {
                         _log?.LogInfo($"[mcx-remote] btn report=0x{reportId:X2} usage=0x{usage:X4} UNMAPPED " +

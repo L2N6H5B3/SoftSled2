@@ -374,6 +374,7 @@ namespace SoftSledWPF.Components.Shell {
                 ChkOverscan.IsChecked          = _config.EnableOverscanMargin;
                 ChkHdContent.IsChecked         = _config.EnableHdContent;
                 ChkUiSounds.IsChecked          = _config.EnableUiSounds;
+                ChkVolumeOverride.IsChecked    = _config.OnScreenVolumeOverride;
                 ChkPopups.IsChecked            = _config.EnablePopups;
                 ChkToolbar.IsChecked           = _config.EnableToolbar;
                 ChkMouseInput.IsChecked        = _config.EnableMouseInput;
@@ -532,6 +533,7 @@ namespace SoftSledWPF.Components.Shell {
             _config.EnableOverscanMargin    = ChkOverscan.IsChecked == true;
             _config.EnableHdContent         = ChkHdContent.IsChecked == true;
             _config.EnableUiSounds          = ChkUiSounds.IsChecked == true;
+            _config.OnScreenVolumeOverride  = ChkVolumeOverride.IsChecked == true;
             _config.EnablePopups            = ChkPopups.IsChecked == true;
             _config.EnableToolbar           = ChkToolbar.IsChecked == true;
             _config.EnableMouseInput        = ChkMouseInput.IsChecked == true;
