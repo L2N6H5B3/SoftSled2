@@ -12,7 +12,7 @@ namespace SoftSledWPF.Components.Shell {
 
     /// <summary>
     /// "Apps" settings sub-view: the list of local applications the WMC host
-    /// may launch on this PC through SSLDCMD (the "SoftSled Apps" add-in).
+    /// may launch on this PC through SSLDCMD (the SoftSled Features add-in).
     /// Rows are built in code like the Remote page. Edits persist immediately.
     /// </summary>
     public partial class ConfigPage {

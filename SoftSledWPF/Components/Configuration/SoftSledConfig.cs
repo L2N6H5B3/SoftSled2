@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 
 namespace SoftSled.Components.Configuration {
 
@@ -16,6 +17,11 @@ namespace SoftSled.Components.Configuration {
         public string RdpLoginHost = "";
         public string RdpLoginUserName = "";
         public string RdpLoginPassword = "";
+        // The WMC PC's computer name, and its network card's MAC address
+        // (AA:BB:CC:DD:EE:FF; empty if it didn't send one). Both are saved
+        // whenever it sends its login details. The MAC is for future use.
+        public string HostName = "";
+        public string HostMacAddress = "";
         public bool EnableRemoteRendering = true;
         public bool EnableOverscanMargin = false;
         // Connect through the SoftSled relay when the WMC PC has one (installed
@@ -68,6 +74,31 @@ namespace SoftSled.Components.Configuration {
         // no config in the wild carries them.
         public string LogFileDirectory = "";
         public string DumpsDirectory   = "";
+
+        /// <summary>What to call the WMC PC on screen: its name, or its address
+        /// if the name isn't known.</summary>
+        internal string GetHostDisplayName() {
+            // Pairings made before HostName existed still have the user name.
+            string name = string.IsNullOrWhiteSpace(HostName) ? HostNameFromUser(RdpLoginUserName) : HostName;
+            return name.Length > 0 ? name : RdpLoginHost;
+        }
+
+        /// <summary>The computer name in an extender user name. Media Center
+        /// names these users "Mcx&lt;number&gt;-&lt;computer name&gt;". Empty if
+        /// <paramref name="user"/> isn't one.</summary>
+        internal static string HostNameFromUser(string user) {
+            var match = Regex.Match(user ?? "", @"^Mcx\d+-([\w-]+)$", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups[1].Value : "";
+        }
+
+        /// <summary>The MAC address in the application data the WMC PC sends
+        /// ("version=...;wolmac=AABBCCDDEEFF;"), as AA:BB:CC:DD:EE:FF. Empty if
+        /// there is none.</summary>
+        internal static string MacFromApplicationData(string data) {
+            var match = Regex.Match(data ?? "", @"(?:^|;)\s*wolmac=([0-9a-f]{12})(?![0-9a-f])", RegexOptions.IgnoreCase);
+            string mac = match.Success ? match.Groups[1].Value.ToUpperInvariant() : "000000000000";
+            return mac == "000000000000" ? "" : Regex.Replace(mac, "(..)(?!$)", "$1:");
+        }
 
         /// <summary>
         /// Fold the pre-merge <see cref="LogFileDirectory"/> /
@@ -207,7 +238,7 @@ namespace SoftSled.Components.Configuration {
         public List<RemoteButtonBinding> RemoteButtonBindings = new List<RemoteButtonBinding>();
 
         // Applications the WMC host may launch ON THIS PC via the SSLDCMD
-        // channel (the "SoftSled Apps" WMC add-in). Only entries in this list
+        // channel (the SoftSled Features add-in). Only entries in this list
         // can ever be launched — the host picks by Id, never by path — so the
         // host can't run arbitrary programs here. Managed on the Apps
         // settings page. Empty by default.
@@ -249,7 +280,7 @@ namespace SoftSled.Components.Configuration {
         /// <summary>Minimize SoftSled while the app runs and bring it back when
         /// the app exits (or the remote's Green button is pressed).</summary>
         public bool MinimizeSoftSled = true;
-        /// <summary>Show on Media Center's Start menu ribbon ("SoftSled Apps"
+        /// <summary>Show on Media Center's Start menu ribbon ("Extender Apps"
         /// strip). The strip holds 5 tiles: with more apps than fit, the first
         /// 4 favourites plus an "All apps" tile. No favourites = first apps.</summary>
         public bool Favourite = false;

@@ -402,7 +402,7 @@ namespace SoftSledWPF.Components.Shell {
                 UpdateAnimationDependencies();
 
                 PairingStatusText.Text = _config.IsPaired
-                    ? $"Paired with {_config.RdpLoginHost} (user {_config.RdpLoginUserName})"
+                    ? $"Paired with {_config.GetHostDisplayName()} ({_config.RdpLoginHost}, user {_config.RdpLoginUserName})"
                     : "Not paired — choose Start Extender from the main menu to pair.";
                 UnpairButton.IsEnabled = _config.IsPaired;
             } finally {
@@ -607,6 +607,8 @@ namespace SoftSledWPF.Components.Shell {
                 _config.RdpLoginHost = "";
                 _config.RdpLoginUserName = "";
                 _config.RdpLoginPassword = "";
+                _config.HostName = "";
+                _config.HostMacAddress = "";
                 SoftSledConfigManager.WriteConfig(_config);
                 ConfigChanged?.Invoke(this, EventArgs.Empty);
             } catch (Exception ex) {
