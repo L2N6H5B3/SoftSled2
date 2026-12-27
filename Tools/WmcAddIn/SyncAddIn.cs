@@ -79,7 +79,7 @@ namespace SoftSled.WmcAddIn {
             DateTime started = DateTime.Now;
 
             using (client) {
-                client.Hello("Extender Apps sync");
+                client.Hello("SoftSled Features sync");
                 List<CatalogApp> apps = AppCatalog.Load(client);
 
                 var candidates = new List<CatalogApp>();

@@ -1,4 +1,5 @@
-// Extender Apps — Windows Media Center add-in for SoftSled extenders.
+// SoftSled Features: an add-in for Windows Media Center. Its first feature is Extender Apps:
+// starting applications on the SoftSled extender from Media Center.
 //
 // One add-in class, several entry points told apart by their `context`:
 //   launch:<id>   a Start-menu strip tile: start that app on the extender PC
@@ -23,7 +24,7 @@ using Microsoft.MediaCenter.Hosting;
 using SoftSled.Components.VirtualChannel;
 using SoftSled.Host;
 
-[assembly: AssemblyTitle("Extender Apps (SoftSled Media Center add-in)")]
+[assembly: AssemblyTitle("SoftSled Features")]
 [assembly: AssemblyVersion("1.3.0.0")]
 
 namespace SoftSled.WmcAddIn {
@@ -68,7 +69,7 @@ namespace SoftSled.WmcAddIn {
             List<CatalogApp> apps;
             using (SsldClient client = OpenOrExplain()) {
                 if (client == null) return;
-                client.Hello("Extender Apps");
+                client.Hello("SoftSled Features");
                 apps = AppCatalog.Load(client);
             }
             if (apps.Count == 0) {

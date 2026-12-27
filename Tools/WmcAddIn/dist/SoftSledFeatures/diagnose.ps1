@@ -1,12 +1,12 @@
-# Extender Apps (SoftSled) diagnostics. Run ON THE WMC HOST, elevated, WHILE the SoftSled
+# SoftSled Features diagnostics. Run ON THE WMC HOST, elevated, WHILE the SoftSled
 # extender is connected (so the extender user's registry hive is loaded).
-# Writes softsled-apps-diag.txt next to this script. PowerShell 2.0 compatible.
+# Writes softsled-addin-diag.txt next to this script. PowerShell 2.0 compatible.
 #
 # Collects: add-in log + last strip XML of every Mcx user, and every Media
 # Center Extensibility registry entry (all-users AND each loaded user) that
 # mentions SoftSled or the strip's ids, plus the Start Menu key.
 
-$out = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'softsled-apps-diag.txt'
+$out = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'softsled-addin-diag.txt'
 $lines = New-Object System.Collections.ArrayList
 function Add($s) { [void]$lines.Add([string]$s) }
 
@@ -14,7 +14,7 @@ $stripApp = 'd6a1f6b2-5c1e-4a0f-9a59-3f1c2b7e8d41'
 $mainApp  = 'ab2004fc-5530-4132-92ad-814c44917263'
 $pattern  = "SoftSled|$stripApp|$mainApp|Custom Start Menu"
 
-Add ("Extender Apps (SoftSled) diagnostics  " + (Get-Date))
+Add ("SoftSled Features diagnostics  " + (Get-Date))
 Add ("OS: " + [Environment]::OSVersion.VersionString)
 Add ""
 
