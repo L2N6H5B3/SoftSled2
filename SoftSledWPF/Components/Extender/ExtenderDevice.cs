@@ -278,6 +278,11 @@ namespace SoftSled.Components.Extender {
             config.RdpLoginHost = rdpHost;
             config.RdpLoginUserName = rdpUser;
             config.RdpLoginPassword = rdpPass;
+            // HostFriendlyName isn't the computer's name (Windows 7 sends "Windows 7").
+            config.HostName = SoftSledConfig.HostNameFromUser(rdpUser);
+            config.HostMacAddress = SoftSledConfig.MacFromApplicationData(ApplicationData);
+            m_logger.LogInfo("[RXAD] Host name: " + (config.HostName.Length > 0 ? config.HostName : "unknown")
+                + ", MAC address: " + (config.HostMacAddress.Length > 0 ? config.HostMacAddress : "not sent"));
             SoftSledConfigManager.WriteConfig(config);
 
             m_logger.LogInfo("[RXAD] Extender Experience data exchanged!");

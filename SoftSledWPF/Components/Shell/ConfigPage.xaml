@@ -535,7 +535,7 @@
             </Grid>
 
             <!-- ===== Apps sub-view ======================================= -->
-            <!-- Local applications the WMC "SoftSled Apps" add-in may launch
+            <!-- Local applications the SoftSled Features add-in may launch
                  on this PC (SSLDCMD app.launch). Rows built in BuildAppsRows. -->
             <Grid x:Name="AppsView"
                   Margin="100,150,80,60"

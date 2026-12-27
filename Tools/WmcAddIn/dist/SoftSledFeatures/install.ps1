@@ -1,5 +1,5 @@
-# Installs (or with -Uninstall removes) the Extender Apps Media Center add-in
-# (SoftSled).
+# Installs (or with -Uninstall removes) the SoftSled Features add-in for Media Center.
+# SoftSled Host Setup runs this same script.
 # Run ON THE WMC HOST from an elevated prompt. PowerShell 2.0 compatible (Win7).
 #
 #   install.cmd             build against this host's Media Center, GAC-install,
@@ -8,6 +8,8 @@
 param([switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
+# PowerShell 2.0 can exit 0 after an error, so report it and set the code here.
+trap { Write-Host "ERROR: $_"; exit 1 }
 $here    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest    = Join-Path $env:ProgramFiles 'SoftSled\WmcAddIn'
 $dll     = Join-Path $dest 'SoftSled.WmcAddIn.dll'
@@ -22,6 +24,7 @@ $syncId  = '{4f6b2c8e-1d3a-4e5f-8b7a-9c0d1e2f3a4b}'   # background: per-user Sta
 # the (empty) strip is registered here for all users; each extender's tiles
 # are written per user by the add-in (SyncAddIn.cs). Keep these in sync.
 $stripId    = '{d6a1f6b2-5c1e-4a0f-9a59-3f1c2b7e8d41}'
+$appTitle   = 'SoftSled Features'
 $stripTitle = 'Extender Apps'
 $stripCat   = 'Custom Start Menu\SoftSledApps'
 $mcKey      = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Media Center'
@@ -57,7 +60,7 @@ if ($Uninstall) {
                    '(the strip itself is gone, so they stay hidden). To clear them fully: before uninstalling, remove all ' +
                    'apps in SoftSled (Settings > Apps) and connect each extender once.')
     if (Test-InGac) { Write-Warning 'SoftSled.WmcAddIn is still in the GAC (remove it manually from C:\Windows\assembly).' }
-    Write-Host 'Extender Apps removed.'
+    Write-Host 'SoftSled Features removed.'
     return
 }
 
@@ -65,6 +68,7 @@ Write-Host 'Building against this PC''s Media Center...'
 & cmd.exe /c "`"$here\build.cmd`""
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
+if (Test-Path $dll) { $publish.GacRemove($dll) }   # so the GAC can't keep an older build of the same version
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item (Join-Path $here 'SoftSled.WmcAddIn.dll') $dll -Force
 Copy-Item (Join-Path $here 'SoftSledApps.png') $png -Force
@@ -78,7 +82,7 @@ $addin = [Security.SecurityElement]::Escape("SoftSled.WmcAddIn.AppsAddIn, $name"
 $sync  = [Security.SecurityElement]::Escape("SoftSled.WmcAddIn.SyncAddIn, $name")
 $image = [Security.SecurityElement]::Escape($png)
 $xml = @"
-<application title="$stripTitle" id="$appId">
+<application title="$appTitle" id="$appId">
   <entrypoint id="$entryId"
               addin="$addin"
               title="$stripTitle"

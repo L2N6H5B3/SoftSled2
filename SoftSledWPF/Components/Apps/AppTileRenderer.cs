@@ -14,7 +14,7 @@ namespace SoftSled.Components.Apps {
 
     /// <summary>
     /// Renders the 16:9 tiles Media Center shows for a launchable app on the
-    /// "SoftSled Apps" Start-menu strip and the All-apps page: a colour tile
+    /// "Extender Apps" Start-menu strip and the All-apps page: a colour tile
     /// (focused) and a dimmed greyscale twin (not focused).
     ///
     /// Source: the user's chosen picture (centre-cropped to fill), else the

@@ -802,7 +802,7 @@ namespace SoftSledWPF.Components.Shell {
             }
             m_logger.LogInfo("Extender is paired with " + config.RdpLoginHost);
             // Personalise the banner now that we know who we're calling.
-            UpdateConnectingStatus("Waiting to connect to " + config.RdpLoginHost + " ...");
+            UpdateConnectingStatus("Waiting to connect to " + config.GetHostDisplayName() + " ...");
 
             Connect(config);
         }
@@ -1363,7 +1363,7 @@ namespace SoftSledWPF.Components.Shell {
                 Key = "app.running", Type = "string", ReadOnly = true, Applies = "-",
                 Get = () => ShellHost?.AppLauncher?.RunningAppId ?? "" });
 
-            // ---- Local app launching (WMC "SoftSled Apps" add-in) ----------
+            // ---- Local app launching (SoftSled Features add-in) ----------
             // `apps` lists ONLY the user-configured LaunchableApps; the host
             // launches by id, never by path.
             h.RegisterCommand("apps", req => {

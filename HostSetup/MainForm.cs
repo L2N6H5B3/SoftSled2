@@ -9,15 +9,18 @@ namespace SoftSled.HostSetup {
     /// Single-window host setup utility. Detects the current install state,
     /// and lets the user Install (replace Mcx2Prov.exe + import the CA cert)
     /// or Uninstall (restore the original Mcx2Prov.exe from backup + remove
-    /// the CA cert), with the SoftSled relay as an option — both run on a background thread and stream into a log.
+    /// the CA cert), with the SoftSled relay and
+    /// the SoftSled Features add-in as options — both run on a background thread and stream into a log.
     /// </summary>
     internal sealed class MainForm : Form {
 
         private readonly Label   _lblMcx;
         private readonly Label   _lblCert;
         private readonly Label   _lblRelay;
+        private readonly Label   _lblAddIn;
         private readonly Label   _summary;
         private readonly CheckBox _relayOption;
+        private readonly CheckBox _addInOption;
         private readonly Button  _installButton;
         private readonly Button  _uninstallButton;
         private readonly Button  _closeButton;
@@ -29,7 +32,7 @@ namespace SoftSled.HostSetup {
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(660, 640);
+            ClientSize = new Size(660, 664);
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.White;
 
@@ -72,15 +75,25 @@ namespace SoftSled.HostSetup {
             _lblRelay = new Label {
                 AutoSize = false, Location = new Point(20, 222), Size = new Size(620, 22),
             };
+            _lblAddIn = new Label {
+                AutoSize = false, Location = new Point(20, 246), Size = new Size(620, 22),
+            };
             _summary = new Label {
-                AutoSize = false, Location = new Point(20, 250), Size = new Size(620, 22),
+                AutoSize = false, Location = new Point(20, 274), Size = new Size(620, 22),
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             };
 
             _relayOption = new CheckBox {
                 Text = "Install the SoftSled relay (optional). It makes Media Center's screens much faster on " +
                        "extenders that use Wi-Fi. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 276), Size = new Size(617, 40),
+                AutoSize = false, Location = new Point(23, 300), Size = new Size(617, 40),
+                CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
+            };
+
+            _addInOption = new CheckBox {
+                Text = "Install the SoftSled Features WMC Add-in (optional). It lets you start apps on your " +
+                       "extender from Media Center. To remove it later, untick this and click Re-install.",
+                AutoSize = false, Location = new Point(23, 342), Size = new Size(617, 40),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
@@ -90,23 +103,23 @@ namespace SoftSled.HostSetup {
                 ScrollBars = ScrollBars.Vertical,
                 BackColor = Color.FromArgb(245, 245, 245),
                 Font = new Font("Consolas", 9f),
-                Location = new Point(20, 328),
-                Size = new Size(620, 244),
+                Location = new Point(20, 392),
+                Size = new Size(620, 204),
                 TabStop = false,
             };
 
             _installButton = new Button {
-                Text = "Install", Location = new Point(300, 584), Size = new Size(96, 28),
+                Text = "Install", Location = new Point(300, 608), Size = new Size(96, 28),
             };
             _installButton.Click += InstallButton_Click;
 
             _uninstallButton = new Button {
-                Text = "Uninstall", Location = new Point(404, 584), Size = new Size(112, 28),
+                Text = "Uninstall", Location = new Point(404, 608), Size = new Size(112, 28),
             };
             _uninstallButton.Click += UninstallButton_Click;
 
             _closeButton = new Button {
-                Text = "Close", Location = new Point(524, 584), Size = new Size(114, 28),
+                Text = "Close", Location = new Point(524, 608), Size = new Size(114, 28),
             };
             _closeButton.Click += (s, e) => Close();
 
@@ -116,8 +129,10 @@ namespace SoftSled.HostSetup {
             Controls.Add(_lblMcx);
             Controls.Add(_lblCert);
             Controls.Add(_lblRelay);
+            Controls.Add(_lblAddIn);
             Controls.Add(_summary);
             Controls.Add(_relayOption);
+            Controls.Add(_addInOption);
             Controls.Add(_log);
             Controls.Add(_installButton);
             Controls.Add(_uninstallButton);
@@ -125,10 +140,11 @@ namespace SoftSled.HostSetup {
 
             Load += (s, e) => {
                 RefreshState();
-                // Suggest the relay on a new setup. On a PC that is already set
+                // Suggest both options on a new setup. On a PC that is already set
                 // up, start from what it has, so Re-install changes nothing extra.
-                _relayOption.Checked = RelayActions.IsInstalled()
-                    || !(SetupActions.IsMcx2ProvInstalled() && SetupActions.IsCaCertInstalled());
+                bool newSetup = !(SetupActions.IsMcx2ProvInstalled() && SetupActions.IsCaCertInstalled());
+                _relayOption.Checked = newSetup || RelayActions.IsInstalled();
+                _addInOption.Checked = newSetup || AddInActions.IsPresent();
             };
         }
 
@@ -141,11 +157,15 @@ namespace SoftSled.HostSetup {
             bool cert   = SetupActions.IsCaCertInstalled();
             bool relay  = RelayActions.IsInstalled();
             bool relayUp = relay && RelayActions.IsAnswering();
+            bool addIn  = AddInActions.IsPresent();
+            bool addInOk = AddInActions.IsInstalled();
 
             SetStatusLabel(_lblMcx,  "Patched Mcx2Prov.exe:",    mcx,  mcx  ? "Installed" : "Not installed");
             SetStatusLabel(_lblCert, "SoftSled CA certificate:", cert, cert ? "Trusted in root store" : "Not present");
             SetStatusLabel(_lblRelay, "SoftSled relay:", relayUp,
                            relayUp ? "Running" : relay ? "Installed, but not running" : "Not installed (optional)");
+            SetStatusLabel(_lblAddIn, "SoftSled Features WMC Add-in:", addInOk,
+                           addInOk ? "Installed" : addIn ? "Partly installed" : "Not installed (optional)");
 
             if (!admin) {
                 _summary.ForeColor = Color.Firebrick;
@@ -163,9 +183,10 @@ namespace SoftSled.HostSetup {
 
             _installButton.Enabled   = admin;
             _relayOption.Enabled     = admin;
+            _addInOption.Enabled     = admin;
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
-            // Anything to undo? the patch, a backup we could restore, the cert or the relay.
-            _uninstallButton.Enabled = admin && (mcx || backup || cert || relay);
+            // Anything to undo? the patch, a backup we could restore, the cert or an option.
+            _uninstallButton.Enabled = admin && (mcx || backup || cert || relay || addIn);
             _closeButton.Enabled     = true;
         }
 
@@ -180,24 +201,31 @@ namespace SoftSled.HostSetup {
             RunAsync("Installing SoftSled host setup...",
                      SetupActions.PatchMcx2Prov,
                      SetupActions.ImportCaCertificate,
-                     _relayOption.Checked ? RelayActions.Install : (Func<Action<string>, bool>)RemoveRelayIfInstalled);
+                     _relayOption.Checked ? RelayActions.Install : (Func<Action<string>, bool>)RemoveRelayIfInstalled,
+                     _addInOption.Checked ? AddInActions.Install : (Func<Action<string>, bool>)RemoveAddInIfPresent);
         }
 
         private void UninstallButton_Click(object sender, EventArgs e) {
             RunAsync("Uninstalling SoftSled host setup...",
                      SetupActions.RestoreMcx2Prov,
                      SetupActions.RemoveCaCertificate,
-                     RemoveRelayIfInstalled);
+                     RemoveRelayIfInstalled,
+                     RemoveAddInIfPresent);
         }
 
         private static bool RemoveRelayIfInstalled(Action<string> log) {
             return !RelayActions.IsInstalled() || RelayActions.Remove(log);
         }
 
+        private static bool RemoveAddInIfPresent(Action<string> log) {
+            return !AddInActions.IsPresent() || AddInActions.Remove(log);
+        }
+
         private void RunAsync(string startMessage, params Func<Action<string>, bool>[] steps) {
             _installButton.Enabled = false;
             _uninstallButton.Enabled = false;
             _relayOption.Enabled = false;
+            _addInOption.Enabled = false;
             _closeButton.Enabled = false;
             _log.Clear();
             Log(startMessage);

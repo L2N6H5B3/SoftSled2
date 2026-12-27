@@ -98,7 +98,7 @@ While an app with "step aside" runs, SoftSled minimizes WITHOUT dropping the
 RDP session, and stops forwarding remote input to WMC (Raw Input is
 INPUTSINK). It comes back when the app exits (if it ran ≥5 s — quicker exits
 are treated as launcher stubs), when the user restores it by hand, or on the
-remote's Green button. Host side: `Tools/WmcAddIn`:
+remote's Green button. Host side: the SoftSled Features add-in (`Tools/WmcAddIn`):
 * **Start-menu strip** ("Extender Apps"). Win7 lists strips only from HKLM, so
   install.ps1 registers the empty strip for all users; a Background entry
   point at Media Center startup writes each extender's TILES per user (HKCU

@@ -75,7 +75,7 @@ namespace SoftSledWPF.Components.Shell {
                 var cfg = SoftSledConfigManager.ReadConfig();
                 if (cfg.IsPaired) {
                     _pollTimer.Stop();
-                    StatusText.Text = $"Paired with {cfg.RdpLoginHost} — starting session...";
+                    StatusText.Text = $"Paired with {cfg.GetHostDisplayName()} — starting session...";
                     // Defer one tick to let the user see the success banner.
                     Dispatcher.BeginInvoke(new Action(() =>
                         PairingCompleted?.Invoke(this, EventArgs.Empty)));

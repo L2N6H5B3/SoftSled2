@@ -44,6 +44,7 @@
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="AddInActions.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="MainForm.cs">
       <SubType>Form</SubType>
@@ -64,6 +65,12 @@
     <!-- The relay service's program, built just before this project. -->
     <EmbeddedResource Include="..\HostRelay\bin\$(Configuration)\SoftSledRelay.exe">
       <LogicalName>SoftSledRelay.exe</LogicalName>
+      <Visible>false</Visible>
+    </EmbeddedResource>
+    <!-- The SoftSled Features add-in, as source: AddInActions builds it on the
+         WMC PC. Same files as Tools\WmcAddIn\package.cmd. -->
+    <EmbeddedResource Include="..\Tools\WmcAddIn\*.cs;..\Tools\WmcAddIn\AllApps.mcml;..\Tools\WmcAddIn\build.cmd;..\Tools\WmcAddIn\install.ps1;..\Tools\WmcAddIn\SoftSled.WmcAddIn.snk;..\Tools\WmcAddIn\SoftSledApps.png;..\Tools\SsldCmdTest\SsldClient.cs;..\SoftSledWPF\Components\VirtualChannel\SsldProtocol.cs">
+      <LogicalName>AddIn/%(Filename)%(Extension)</LogicalName>
       <Visible>false</Visible>
     </EmbeddedResource>
   </ItemGroup>

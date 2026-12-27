@@ -32,7 +32,7 @@ namespace SoftSledWPF.Components.Shell {
             // the landing page (eg. after the user unpairs from settings).
             var config = SoftSledConfigManager.ReadConfig();
             StatusText.Text = config.IsPaired
-                ? $"Paired with {config.RdpLoginHost}"
+                ? $"Paired with {config.GetHostDisplayName()}"
                 : "Not paired — choose Start Extender to begin";
 
             // With tray mode on, this item folds the window to the tray rather
