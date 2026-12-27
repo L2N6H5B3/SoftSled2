@@ -20,32 +20,57 @@ namespace SoftSled.Components.Communication {
 
         // A relay on an awake PC answers within a few ms, so this is long even for Wi-Fi.
         private const int RelayAnswerMs = 500;
+        // An extender port that answers this fast was already awake.
+        private const int AwakeMs = 300;
         // How long a sleeping PC gets to wake. Same as FreeRDP's own connect timeout.
         private const int WakeMs = 15000;
 
         public static async Task<ushort> ChoosePortAsync(string host, Action<string> log) {
-            if (await RelayAnswersAsync(host)) {
-                log("Relay: found on port " + RelayPort + ", connecting through it");
-                return RelayPort;
-            }
-
-            // Silence means there is no relay, or that the PC is asleep. A
-            // connection to the extender port wakes it, as it did before the
-            // relay existed. Once that answers, the PC is awake: ask again.
             var started = DateTime.UtcNow;
-            using (var client = new TcpClient()) {
-                if (!await ConnectAsync(client, host, DirectPort, WakeMs)) {
+            using (var relay = new TcpClient())
+            using (var direct = new TcpClient()) {
+                // Asking the relay also wakes a sleeping PC.
+                var ask = AskAsync(relay, host);
+                var giveUp = Task.Delay(WakeMs);
+                if (await Task.WhenAny(ask, Task.Delay(RelayAnswerMs)) == ask) {
+                    if (await ask) {
+                        log("Relay: found on port " + RelayPort + ", connecting through it");
+                        return RelayPort;
+                    }
+                    log("Relay: not found, using the normal connection");
+                    return DirectPort;
+                }
+
+                // Silence: the firewall drops the relay port on a PC without the
+                // relay, or the PC is asleep. Try the extender port as well, and
+                // keep waiting for the relay.
+                var knockStarted = DateTime.UtcNow;
+                var knock = TryConnectAsync(direct, host, DirectPort);
+                var first = await Task.WhenAny(ask, knock, giveUp);
+
+                if (first == ask && await ask) {
+                    log("Relay: found on port " + RelayPort + " after " + Since(started) + " ms");
+                    return RelayPort;
+                }
+                if (first == giveUp) {
                     log("Relay: no answer from the WMC PC, trying the normal connection");
                     return DirectPort;
                 }
+                if (first == knock && await knock && Since(knockStarted) >= AwakeMs) {
+                    // The PC has just woken. The relay attempt may be waiting to
+                    // retry, so ask again now.
+                    if (await RelayAnswersAsync(host)) {
+                        log("Relay: found on port " + RelayPort + " after waiting " + Since(started) + " ms for the WMC PC");
+                        return RelayPort;
+                    }
+                }
+                log("Relay: not found, using the normal connection (" + Since(started) + " ms)");
+                return DirectPort;
             }
-            int waited = (int)(DateTime.UtcNow - started).TotalMilliseconds;
-            if (await RelayAnswersAsync(host)) {
-                log("Relay: found on port " + RelayPort + " after waiting " + waited + " ms for the WMC PC");
-                return RelayPort;
-            }
-            log("Relay: not found, using the normal connection (WMC PC answered in " + waited + " ms)");
-            return DirectPort;
+        }
+
+        private static int Since(DateTime start) {
+            return (int)(DateTime.UtcNow - start).TotalMilliseconds;
         }
 
         private static async Task<bool> RelayAnswersAsync(string host) {
@@ -73,11 +98,6 @@ namespace SoftSled.Components.Communication {
             } catch (Exception ex) when (IsNetworkFailure(ex)) {
                 return false;
             }
-        }
-
-        private static async Task<bool> ConnectAsync(TcpClient client, string host, int port, int timeoutMs) {
-            var connect = TryConnectAsync(client, host, port);
-            return await Task.WhenAny(connect, Task.Delay(timeoutMs)) == connect && await connect;
         }
 
         private static async Task<bool> TryConnectAsync(TcpClient client, string host, int port) {
