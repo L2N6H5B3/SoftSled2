@@ -197,6 +197,34 @@ namespace SoftSled.Components.Splash {
             }
         }
 
+        private System.Windows.Media.Imaging.RenderTargetBitmap _probe;
+
+        /// <summary>
+        /// How opaque the splash UI is at the centre of the host, 0-255:
+        /// 0 = the video plane below shows through untouched. Renders that
+        /// one pixel. UI thread only.
+        /// </summary>
+        public int CentreAlpha() {
+            if (ActualWidth <= 0 || ActualHeight <= 0) return 255;
+            if (_probe == null)
+                _probe = new System.Windows.Media.Imaging.RenderTargetBitmap(1, 1, 96, 96, PixelFormats.Pbgra32);
+            _probe.Clear();
+            var pixel = new DrawingVisual();
+            using (var dc = pixel.RenderOpen()) {
+                dc.DrawRectangle(new VisualBrush(_rootVisual) {
+                    ViewboxUnits = BrushMappingMode.Absolute,
+                    // In the scene's own (logical canvas) coordinates: a brush
+                    // leaves out its visual's Transform.
+                    Viewbox = new Rect(_logicalCanvasWidth / 2, _logicalCanvasHeight / 2, 1, 1),
+                    Stretch = Stretch.Fill,
+                }, null, new Rect(0, 0, 1, 1));
+            }
+            _probe.Render(pixel);
+            var bgra = new byte[4];
+            _probe.CopyPixels(bgra, 4, 0);
+            return bgra[3];
+        }
+
         // -------- Visual-host plumbing (required for custom DrawingVisual hosts) --------
 
         protected override int VisualChildrenCount => _children.Count;

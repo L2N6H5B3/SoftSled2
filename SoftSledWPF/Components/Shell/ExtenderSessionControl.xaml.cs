@@ -206,10 +206,13 @@ namespace SoftSledWPF.Components.Shell {
 
         /// <summary>True when the extender is showing FULL-SCREEN video with NO
         /// WMC UI over the dead-centre pixel (alpha==0) — i.e. actually watching,
-        /// not in a menu/OSD. Arms the Media Playback Mode remap.</summary>
+        /// not in a menu/OSD. Arms the Media Playback Mode remap. In RUI mode the
+        /// UI is not in the RDP framebuffer, so the splash scene is asked.</summary>
         private bool IsMediaFocused() {
             try {
                 if (_surfaceRouter == null || !_surfaceRouter.IsVideoFullScreen) return false;
+                if (_renderMode == SoftSled.Components.Extender.WMCRenderMode.RUI)
+                    return splashHost.CentreAlpha() <= 8;   // the tail of a fade-out counts as clear
                 if (freeRdpClient == null || !freeRdpClient.TryGetCenterPixelAlpha(out byte a)) return false;
                 return a == 0;   // fully transparent centre = video showing through, no UI over it
             } catch { return false; }

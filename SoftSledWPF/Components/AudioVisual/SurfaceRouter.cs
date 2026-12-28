@@ -64,6 +64,7 @@ namespace SoftSled.Components.AudioVisual {
         // Tracks last state to fire only on change.
         public event Action<bool> VideoAboveUiChanged;
         private bool? _videoAboveUi;
+        private bool _isPipBox;   // routed to a small box
         private void RaiseVideoAboveUi(bool above) {
             if (_videoAboveUi == above) return;
             _videoAboveUi = above;
@@ -80,8 +81,13 @@ namespace SoftSled.Components.AudioVisual {
 
         /// <summary>True when a video surface is currently routed FULL-SCREEN
         /// (a surface is active and it's not a PiP sub-rect). Used by the Media
-        /// Playback Mode input gate. Best-effort read from any thread.</summary>
-        public bool IsVideoFullScreen => _currentSurfaceId >= 0 && _currentPipRect.IsEmpty;
+        /// Playback Mode input gate. In RUI mode WMC gives a rectangle for
+        /// full-screen video too, so there it means: covers the centre and is
+        /// not a small PiP box. UI thread only.</summary>
+        public bool IsVideoFullScreen => _currentSurfaceId >= 0
+            && (_currentPipRect.IsEmpty
+                || (!_isPipBox
+                    && _currentPipRect.Contains(_canvas.ActualWidth / 2, _canvas.ActualHeight / 2)));
 
         public SurfaceRouter(WMCRenderMode mode,
                              Canvas canvas,
@@ -188,6 +194,7 @@ namespace SoftSled.Components.AudioVisual {
             }
             _currentSurfaceId = -1;
             _currentPipRect = Rect.Empty;
+            _isPipBox = false;
             UpdateLayoutElement();
             RaiseVideoAboveUi(false);   // media closed → restore below-UI default
             if (_subscribed && _splash != null) {
@@ -337,6 +344,7 @@ namespace SoftSled.Components.AudioVisual {
             _primary.Height = _canvas.ActualHeight;
             UpdateLayoutElement();
             _logger?.LogDebug($"[surface-router] SizeToCanvas → video element at (0,0) {_canvas.ActualWidth:F0}x{_canvas.ActualHeight:F0}");
+            _isPipBox = false;
             RaiseVideoAboveUi(false);   // fullscreen → below the UI (UI overlays)
         }
 
@@ -355,10 +363,10 @@ namespace SoftSled.Components.AudioVisual {
             // A genuine PiP box is small in BOTH dimensions (letterbox bars
             // shrink only one). Raise the video above the UI for PiP so the
             // splash placeholder doesn't cover it; keep it below otherwise.
-            bool isPip = _canvas.ActualWidth > 0 && _canvas.ActualHeight > 0
+            _isPipBox = _canvas.ActualWidth > 0 && _canvas.ActualHeight > 0
                          && rect.Width  < _canvas.ActualWidth  * 0.70
                          && rect.Height < _canvas.ActualHeight * 0.70;
-            RaiseVideoAboveUi(isPip);
+            RaiseVideoAboveUi(_isPipBox);
         }
     }
 
