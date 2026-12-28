@@ -692,8 +692,12 @@ namespace SoftSledWPF.Components.Shell {
                 // re-bind the plane's Source whenever the surface is replaced.
                 // The GPU presenter's D3DImage is stable and never raises this.
                 _videoPresenter.ImageChanged += () => {
-                    if (Dispatcher.CheckAccess()) VideoImage.Source = _videoPresenter?.Image;
-                    else Dispatcher.BeginInvoke(new Action(() => VideoImage.Source = _videoPresenter?.Image));
+                    Action bind = () => {
+                        VideoImage.Source = _videoPresenter?.Image;
+                        _splashController?.SetSceneVideoImage(VideoImage.Source);
+                    };
+                    if (Dispatcher.CheckAccess()) bind();
+                    else Dispatcher.BeginInvoke(bind);
                 };
                 _extSyncController.AttachVideoPresenter(_videoPresenter);
             } catch (Exception ex) {
@@ -717,6 +721,8 @@ namespace SoftSledWPF.Components.Shell {
                 m_logger, Dispatcher, SplashPayloadBigEndian, SplashHandler.SendBytes,
                 enableSplashAudio: enableSplashAudio);
             _splashController.AttachHost(splashHost);
+            _splashController.EnableSceneVideo(cfg.DrawVideoInScene);
+            _splashController.SetSceneVideoImage(VideoImage.Source);
             // Push HostWindow / Window background-colour updates into the
             // dedicated Rectangle that sits at the bottom of the Grid
             // (see ExtenderSessionControl.xaml). This keeps the FFME
@@ -845,6 +851,7 @@ namespace SoftSledWPF.Components.Shell {
             // Dispose the GPU presenter after the controller (which stops
             // feeding it frames). Owned here, not by the controller.
             try { VideoImage.Source = null; } catch { }
+            try { _splashController?.SetSceneVideoImage(null); } catch { }
             try { _videoPresenter?.Dispose(); } catch { }
             _videoPresenter = null;
             if (_overlayDecoder != null) {

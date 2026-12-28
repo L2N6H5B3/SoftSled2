@@ -56,6 +56,9 @@ namespace SoftSled.Components.Configuration {
         public bool EnableToolbar  = true;
         public bool EnableMouseInput = true;
         public bool EnableSplashAudio = true;
+        // Remote Rendering: draw the video as part of Media Center's own screens,
+        // everywhere it asks for it, instead of on one separate plane. Experimental.
+        public bool DrawVideoInScene = false;
         public bool LogDevCapsChannel = false;
         public bool LogMcxSessChannel = false;
         public bool LogAvCtrlChannel  = false;

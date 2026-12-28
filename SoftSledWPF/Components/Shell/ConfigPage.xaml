@@ -355,6 +355,14 @@
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Enable Remote Rendering"
                                       Click="OnConfigChanged"/>
+                            <CheckBox x:Name="ChkDrawVideoInScene"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="Draw video inside the menus (experimental)"
+                                      Click="OnConfigChanged"/>
+                            <TextBlock Style="{StaticResource WmcBodyStyle}"
+                                       Foreground="{StaticResource WmcSubtleTextBrush}"
+                                       Margin="48,2,0,0" FontSize="15"
+                                       Text="Remote Rendering only. Shows the video everywhere Media Center asks for it, such as the Now Playing tile on the home screen. Takes effect the next time you connect."/>
                             <CheckBox x:Name="Chk2DAnimations"
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Enable 2D animations"

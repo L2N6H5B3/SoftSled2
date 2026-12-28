@@ -941,6 +941,18 @@ namespace SoftSled.Components.Splash.Objects {
         }
 
         /// <summary>
+        /// Append the live video (a <c>Surface_Draw</c> of the video surface).
+        /// Paints nothing while drawing in the scene is off.
+        /// </summary>
+        public void AddVideo(SplashVideoSource video, Func<bool> isOpen, Rect src, Rect dstRect, bool stretchToVisual) {
+            if (stretchToVisual) HasStretchToVisualOp = true;
+            _ops.Add((dc, visualBounds, tint) => {
+                if (isOpen()) video.Draw(dc, src,
+                    stretchToVisual ? new Rect(0, 0, visualBounds.Width, visualBounds.Height) : dstRect);
+            });
+        }
+
+        /// <summary>
         /// Append a pool-composition image op (SurfacePool_Draw,
         /// spec §2.2.4.12.1). The surface's sub-image is placed at a
         /// FRACTIONAL rectangle of the final destination — computed by the

@@ -595,6 +595,59 @@ namespace SoftSled.Components.Splash {
                 return true;
             } catch { return false; }   // visual not rooted yet
         }
+
+        // ---- Video drawn inside the scene (config DrawVideoInScene) ----
+        // Instead of one video plane routed to the largest place, every visual
+        // WMC draws the video into paints it itself. The tracking here goes on
+        // as before; SurfaceRouter just keeps the plane out of sight.
+        private readonly Objects.SplashVideoSource _sceneVideo = new Objects.SplashVideoSource();
+
+        /// <summary>Turn drawing the video inside the scene on or off. Call
+        /// before the session starts. UI thread.</summary>
+        public void EnableSceneVideo(bool enabled) {
+            _sceneVideo.Enabled = enabled;
+            if (_host != null) _host.SceneVideo = enabled ? _sceneVideo : null;
+        }
+
+        /// <summary>The presenter's picture (again whenever it is replaced). UI thread.</summary>
+        public void SetSceneVideoImage(System.Windows.Media.ImageSource image) {
+            if (ReferenceEquals(_sceneVideo.Image, image)) return;
+            _sceneVideo.Image = image;
+            RepaintSceneVideo();
+        }
+
+        private void RepaintSceneVideo() {
+            if (!_sceneVideo.Enabled) return;
+            foreach (uint h in _videoDrawTargets.Keys)
+                if (_registry.TryGetObject(h, out var o) && o is SplashVisual v) v.RepaintContent();
+        }
+
+        /// <summary>A video instance closed: visuals still carrying it must not
+        /// show whatever plays next.</summary>
+        private void CloseSceneVideo(uint poolHandle) {
+            if (!_sceneVideo.Enabled) return;
+            RepaintSceneVideo();    // a closed instance paints nothing
+            if (_activeVideoInstanceCount == 0) {
+                _sceneVideo.Width = _sceneVideo.Height = 0;
+                return;             // the caller drops every target
+            }
+            var gone = new System.Collections.Generic.List<uint>();
+            foreach (var kv in _videoDrawTargets) if (kv.Value.PoolHandle == poolHandle) gone.Add(kv.Key);
+            foreach (uint h in gone) RemoveVideoDrawTarget(h, "video instance closed");
+        }
+
+        /// <summary>True while the scene itself is drawing the video, so the
+        /// separate video plane must not. UI thread only.</summary>
+        public bool SceneDrawsVideo {
+            get {
+                if (!_sceneVideo.Enabled) return false;
+                foreach (var kv in _videoDrawTargets)
+                    if (kv.Value.Strips != null && kv.Value.Strips.Length > 0
+                        && _registry.TryGetObject(kv.Key, out var o) && o is SplashVisual) return true;
+                return false;
+            }
+        }
+
         private readonly System.Collections.Generic.Dictionary<uint, VideoDrawTarget> _videoDrawTargets
             = new System.Collections.Generic.Dictionary<uint, VideoDrawTarget>();
 
@@ -973,6 +1026,7 @@ namespace SoftSled.Components.Splash {
             public uint SurfaceHandle;
             public uint PoolHandle;
             public bool IsVideo;
+            public bool Closed;     // set by CloseInstance
         }
         private readonly System.Collections.Generic.Dictionary<int, DynamicSurfaceEntry>
             _dynamicSurfaceByUid = new System.Collections.Generic.Dictionary<int, DynamicSurfaceEntry>();
@@ -1031,6 +1085,10 @@ namespace SoftSled.Components.Splash {
                 Valid = true, Width = width, Height = height,
                 AspectW = aspectW, AspectH = aspectH, FpsNum = fpsNum, FpsDen = fpsDen,
             };
+            if (_sceneVideo.Width != width || _sceneVideo.Height != height) {
+                _sceneVideo.Width = width; _sceneVideo.Height = height;
+                RepaintSceneVideo();
+            }
             foreach (var kv in _dynamicSurfaceByUid) {
                 if (kv.Value.IsVideo) SendVideoPoolInputChanged(kv.Value.PoolHandle);
             }
@@ -3365,6 +3423,14 @@ namespace SoftSled.Components.Splash {
                             vdb.Strips.Add(new VideoStripRaw {
                                 Sx = sx, Sy = sy, Sw = sw, Sh = sh, Dx = dx, Dy = dy, Dw = dw, Dh = dh,
                             });
+                            // Drawing in the scene: part of the visual's content,
+                            // in its place among the builder's other draws.
+                            if (_sceneVideo.Enabled && TryResolveRb(rbH, out var videoRb)
+                                && _dynamicSurfaceByUid.TryGetValue(vSurfUid, out var instance)) {
+                                videoRb.AddVideo(_sceneVideo, () => !instance.Closed,
+                                    sw > 0 && sh > 0 ? new Rect(sx, sy, sw, sh) : new Rect(),
+                                    stretchToVisual ? new Rect() : new Rect(dx, dy, dw, dh), stretchToVisual);
+                            }
                             _dumper?.OnEvent($"    [VIDEO-SURFACE-DRAW] uid={vSurfUid} surScene=0x{surf.Handle:X8} " +
                                              $"rb=0x{rbH:X8} src=({sx:F1},{sy:F1},{sw:F1},{sh:F1}) dst=({dx:F1},{dy:F1},{dw:F1},{dh:F1}) strip#{vdb.Strips.Count}");
                         }
@@ -5813,6 +5879,8 @@ namespace SoftSled.Components.Splash {
                                 // the next media's decoder reports afresh.
                                 _videoPoolCallbacks.Remove(entry.PoolHandle);
                                 if (_activeVideoInstanceCount == 0) _lastVideoInput = default(VideoInput);
+                                entry.Closed = true;
+                                CloseSceneVideo(entry.PoolHandle);
                             }
                             // Clear the video-family tracking when the
                             // last active video instance closes — the

@@ -368,6 +368,7 @@ namespace SoftSledWPF.Components.Shell {
                 ChkBootUi.IsChecked            = _config.BootStartMode == BootStartMode.Ui;
                 ChkAcceleration.IsChecked      = _config.Enable3DAcceleration;
                 ChkRemoteRendering.IsChecked   = _config.EnableRemoteRendering;
+                ChkDrawVideoInScene.IsChecked  = _config.DrawVideoInScene;
                 Chk2DAnimations.IsChecked      = _config.Enable2DAnimations;
                 ChkIntenseAnimations.IsChecked = _config.EnableIntenseAnimations;
                 ChkUseRelay.IsChecked          = _config.UseRelay;
@@ -527,6 +528,7 @@ namespace SoftSledWPF.Components.Shell {
             _config.MediaPlaybackModeEnabled = ChkMediaMode.IsChecked == true;
             _config.Enable3DAcceleration    = ChkAcceleration.IsChecked == true;
             _config.EnableRemoteRendering   = ChkRemoteRendering.IsChecked == true;
+            _config.DrawVideoInScene        = ChkDrawVideoInScene.IsChecked == true;
             _config.Enable2DAnimations      = Chk2DAnimations.IsChecked == true;
             _config.EnableIntenseAnimations = ChkIntenseAnimations.IsChecked == true;
             _config.UseRelay                = ChkUseRelay.IsChecked == true;

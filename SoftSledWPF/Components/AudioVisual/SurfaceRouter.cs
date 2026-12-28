@@ -115,6 +115,13 @@ namespace SoftSled.Components.AudioVisual {
         /// video, otherwise the plain Image fitted into its rectangle.</summary>
         private void UpdateLayoutElement() {
             if (_layout == null) return;
+            if (_currentSurfaceId >= 0 && _splash != null && _splash.SceneDrawsVideo) {
+                // The scene paints the video itself, everywhere WMC wants it.
+                _layout.SetStrips(null);
+                _layout.Visibility = Visibility.Collapsed;
+                _primary.Opacity   = 0;
+                return;
+            }
             SplashController.VideoStrip[] strips = null;
             bool have = _currentSurfaceId >= 0 && _splash != null && _splash.TryGetVideoLayout(out strips);
             if (have) {
@@ -366,7 +373,7 @@ namespace SoftSled.Components.AudioVisual {
             _isPipBox = _canvas.ActualWidth > 0 && _canvas.ActualHeight > 0
                          && rect.Width  < _canvas.ActualWidth  * 0.70
                          && rect.Height < _canvas.ActualHeight * 0.70;
-            RaiseVideoAboveUi(_isPipBox);
+            RaiseVideoAboveUi(_isPipBox && _splash?.SceneDrawsVideo != true);
         }
     }
 

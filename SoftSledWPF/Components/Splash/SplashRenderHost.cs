@@ -197,12 +197,15 @@ namespace SoftSled.Components.Splash {
             }
         }
 
+        /// <summary>Set while the video is drawn inside the scene.</summary>
+        internal Objects.SplashVideoSource SceneVideo { get; set; }
+
         private System.Windows.Media.Imaging.RenderTargetBitmap _probe;
 
         /// <summary>
         /// How opaque the splash UI is at the centre of the host, 0-255:
-        /// 0 = the video plane below shows through untouched. Renders that
-        /// one pixel. UI thread only.
+        /// 0 = the video shows untouched. Renders that one pixel, leaving out
+        /// video drawn inside the scene. UI thread only.
         /// </summary>
         public int CentreAlpha() {
             if (ActualWidth <= 0 || ActualHeight <= 0) return 255;
@@ -219,7 +222,8 @@ namespace SoftSled.Components.Splash {
                     Stretch = Stretch.Fill,
                 }, null, new Rect(0, 0, 1, 1));
             }
-            _probe.Render(pixel);
+            if (SceneVideo != null) SceneVideo.Hide(() => _probe.Render(pixel));
+            else _probe.Render(pixel);
             var bgra = new byte[4];
             _probe.CopyPixels(bgra, 4, 0);
             return bgra[3];
