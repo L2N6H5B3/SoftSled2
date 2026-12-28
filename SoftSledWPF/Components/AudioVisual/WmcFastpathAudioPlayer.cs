@@ -35,7 +35,7 @@ namespace SoftSled.Components.AudioVisual {
         private readonly Logger _log;
         private readonly WaveFormat _format;
         private readonly BufferedWaveProvider _buffer;
-        private readonly IWavePlayer _output;
+        private readonly AudioOutput _output;
         // Set SOFTSLED_AUDIO_TRACE=1 to dump every 0x0D message classification.
         // Useful when a sound that "should" play seems to go silent — we want
         // to know if (a) bytes arrived but the player didn't play them, or
@@ -100,7 +100,9 @@ namespace SoftSled.Components.AudioVisual {
         private readonly Dictionary<byte, byte[]> _slots = new Dictionary<byte, byte[]>();
         private byte[] _pending;
 
-        public WmcFastpathAudioPlayer(Logger log) {
+        /// <param name="log">Detailed logging; null = off.</param>
+        /// <param name="deviceLog">Told when the sound device is missing or lost.</param>
+        public WmcFastpathAudioPlayer(Logger log, Logger deviceLog) {
             _log = log;
             _trace = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SOFTSLED_AUDIO_TRACE"));
             _format = new WaveFormat(SampleRate, BitsPerSample, Channels);
@@ -120,11 +122,9 @@ namespace SoftSled.Components.AudioVisual {
             // Framework — works without WASAPI permissions, plays from any
             // thread, and matches WPF Dispatcher's threading model.
             // Latency at default settings is ~150 ms; tighten via
-            // DesiredLatency if click feedback feels sluggish later.
-            _output = new WaveOutEvent {
-                DesiredLatency = 100, // ms
-            };
-            _output.Init(_buffer);
+            // latencyMs if click feedback feels sluggish later.
+            // AudioOutput carries on silently if there is no sound device.
+            _output = new AudioOutput(_buffer, latencyMs: 100, name: "menu sounds", log: deviceLog);
             _output.Play();
 
             _log?.LogInfo($"WMC fastpath audio player armed: {SampleRate} Hz, {BitsPerSample}-bit, {Channels}ch");

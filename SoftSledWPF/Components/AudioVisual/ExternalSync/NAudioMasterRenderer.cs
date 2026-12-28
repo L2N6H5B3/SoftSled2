@@ -78,7 +78,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         private readonly WaveFormat _format;
         private readonly BufferedWaveProvider _provider;
         private readonly SilenceCountingProvider _silenceProvider;
-        private readonly WaveOutEvent _device;
+        private readonly AudioOutput _device;
         private readonly object _gate = new object();
         // Monotonic floor for GetMediaTimeMs: the silence subtraction can
         // transiently dip (silence is counted at consume time, ~device-latency
@@ -221,10 +221,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 ReadFully = false,
             };
             _silenceProvider = new SilenceCountingProvider(_provider);
-            _device = new WaveOutEvent {
-                DesiredLatency = DesiredLatencyMs,
-            };
-            _device.Init(_silenceProvider);
+            // Keeps the clock running (silently) without a sound device, so
+            // video still plays.
+            _device = new AudioOutput(_silenceProvider, DesiredLatencyMs, "media", _log);
             _holding = startHeld;
             if (startHeld) {
                 _holdQueue = new Queue<byte[]>();

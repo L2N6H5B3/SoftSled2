@@ -606,7 +606,7 @@ namespace SoftSledWPF.Components.Shell {
 
 
             // Create Fastpath Audio Player for UI Sounds
-            _audioPlayer = new SoftSled.Components.AudioVisual.WmcFastpathAudioPlayer(cfg.LogRdpFastpath ? m_logger : null);
+            _audioPlayer = new SoftSled.Components.AudioVisual.WmcFastpathAudioPlayer(cfg.LogRdpFastpath ? m_logger : null, m_logger);
             // Enable Fastpath Raw Dumping
             string rawDumpDir = Environment.GetEnvironmentVariable("SOFTSLED_FASTPATH_RAW_DUMP");
             if (!string.IsNullOrWhiteSpace(rawDumpDir)) {
