@@ -23,7 +23,7 @@ namespace SoftSled.Components.Splash {
     /// but every <c>BufferReady</c> event is marshalled onto the WPF
     /// dispatcher before mutating the registry or the render host.
     /// </summary>
-    internal sealed class SplashController {
+    internal sealed partial class SplashController {
 
         private readonly Logger              _logger;
         private readonly Dispatcher          _uiDispatcher;
@@ -1284,6 +1284,9 @@ namespace SoftSled.Components.Splash {
                 _sceneRootHandle = 0;
                 _idContextApp    = 0;
                 _idContextRender = 0;
+                ResetPointer();
+                _pointerIdleTimer?.Stop();
+                _pointerLogged = false;
                 // Back to the default handle bit-split until the next
                 // session's RemoteServerInformation declares its own.
                 _cItemsPerGroupBits = 24;
@@ -5692,12 +5695,13 @@ namespace SoftSled.Components.Splash {
         /// payload with the standard big-endian Command + BufferInfo
         /// envelope.
         /// </summary>
-        private void SendIndividualMessageToServer(uint idContextDest, byte[] payload) {
+        private void SendIndividualMessageToServer(uint idContextDest, byte[] payload, uint idContextSrc = 0) {
             if (_sendBytes == null) {
                 _dumper?.OnEvent($"  (send skipped — no send callback wired)");
                 return;
             }
             if (payload == null) payload = new byte[0];
+            if (idContextSrc == 0) idContextSrc = _idContextRender;
 
             // Command (4 B BE = 1) + BufferInfo (20 B BE) + payload.
             int total = 4 + 20 + payload.Length;
@@ -5708,7 +5712,7 @@ namespace SoftSled.Components.Splash {
             WriteU32BE(buf, ref p, 1u);
 
             // BufferInfo
-            WriteU32BE(buf, ref p, _idContextRender);   // idContextSrc = us
+            WriteU32BE(buf, ref p, idContextSrc);       // idContextSrc = us, unless told otherwise
             WriteU32BE(buf, ref p, idContextDest);      // idContextDest = where server asked
             WriteU32BE(buf, ref p, 0u);                 // idBuffer = 0 (no DataBuffer instance)
             WriteU32BE(buf, ref p, 0u);                 // nFlags = 0 (not a batch)
@@ -5719,7 +5723,7 @@ namespace SoftSled.Components.Splash {
                 Buffer.BlockCopy(payload, 0, buf, p, payload.Length);
             }
 
-            _dumper?.OnEvent($"  -> SEND IndividualBuffer src={_idContextRender} dst={idContextDest} payloadLen={payload.Length}");
+            _dumper?.OnEvent($"  -> SEND IndividualBuffer src={idContextSrc} dst={idContextDest} payloadLen={payload.Length}");
             try { _sendBytes(buf); } catch (Exception ex) {
                 _logger?.LogError("SPLASH: send failed: " + ex.Message);
                 _dumper?.OnEvent("  -> SEND failed: " + ex.Message);

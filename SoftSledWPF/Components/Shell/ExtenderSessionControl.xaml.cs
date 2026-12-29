@@ -256,6 +256,7 @@ namespace SoftSledWPF.Components.Shell {
             byte scancode = (byte)(sc & 0xFF);
             bool extended = ((sc >> 8) & 0xFF) == 0xE0;
 
+            if (!release) _splashController?.PointerIdle();   // a key hides WMC's mouse toolbars
             freeRdpClient.SendKey(scancode, extended, release);
             return true;
         }
@@ -285,6 +286,7 @@ namespace SoftSledWPF.Components.Shell {
         /// WMC doesn't bind (sent as built-in shortcuts, e.g. skip = Ctrl+F).</summary>
         public bool SendScanCodeChordToWmc(int[] codes) {
             if (!_sessionActive || freeRdpClient == null || codes == null || codes.Length == 0) return false;
+            _splashController?.PointerIdle();
             for (int i = 0; i < codes.Length; i++)
                 freeRdpClient.SendKey((byte)(codes[i] & 0xFF), (codes[i] & 0x100) != 0, release: false);
             for (int i = codes.Length - 1; i >= 0; i--)
@@ -419,7 +421,31 @@ namespace SoftSledWPF.Components.Shell {
                 && freeRdpClient.Bitmap != null;
         }
 
+        // In Remote UI mode WMC ignores the RDP mouse: it expects the renderer to
+        // say which item the pointer is over. True while that UI is showing.
+        private bool RemoteUiPointer(MouseEventArgs e, out Point pt) {
+            pt = default(Point);
+            if (!_sessionActive || !_mouseEnabled || _splashController == null
+                || splashHost.Visibility != Visibility.Visible || !_splashController.CanSendPointer) return false;
+            pt = e.GetPosition(splashHost);
+            return true;
+        }
+
+        private static uint PointerButtonOf(MouseButton b) {
+            switch (b) {
+                case MouseButton.Left:   return SoftSled.Components.Splash.SplashPointerMessage.ButtonLeft;
+                case MouseButton.Right:  return SoftSled.Components.Splash.SplashPointerMessage.ButtonRight;
+                case MouseButton.Middle: return SoftSled.Components.Splash.SplashPointerMessage.ButtonMiddle;
+                default:                 return 0;
+            }
+        }
+
         private void RdpDisplay_MouseMove(object sender, MouseEventArgs e) {
+            if (RemoteUiPointer(e, out Point pt)) {
+                ShowCursorAndArmHide();
+                _splashController.PointerMove(pt);
+                return;
+            }
             if (!MouseGatesOpen()) return;
             ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
@@ -427,6 +453,12 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseDown(object sender, MouseButtonEventArgs e) {
+            if (RemoteUiPointer(e, out Point pt)) {
+                ShowCursorAndArmHide();
+                MouseInputLayer.Focus();
+                _splashController.PointerButton(pt, PointerButtonOf(e.ChangedButton), true);
+                return;
+            }
             if (!MouseGatesOpen()) return;
             ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
@@ -461,6 +493,10 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseUp(object sender, MouseButtonEventArgs e) {
+            if (RemoteUiPointer(e, out Point pt)) {
+                _splashController.PointerButton(pt, PointerButtonOf(e.ChangedButton), false);
+                return;
+            }
             if (!MouseGatesOpen()) return;
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
             SendMouseMove(x, y);
@@ -489,6 +525,11 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseWheel(object sender, MouseWheelEventArgs e) {
+            if (RemoteUiPointer(e, out Point pt)) {
+                ShowCursorAndArmHide();
+                _splashController.PointerWheel(pt, e.Delta);
+                return;
+            }
             if (!MouseGatesOpen()) return;
             ShowCursorAndArmHide();
             if (!TryMapToRdp(e.GetPosition(rdpDisplay), out var x, out var y)) return;
@@ -506,6 +547,7 @@ namespace SoftSledWPF.Components.Shell {
         // When the cursor leaves rdpDisplay (e.g. drag-out-of-window), release
         // any buttons we sent down — otherwise the host sees a stuck-down state.
         private void RdpDisplay_MouseLeave(object sender, MouseEventArgs e) {
+            if (RemoteUiPointer(e, out _)) _splashController.PointerLeave();
             if (freeRdpClient == null) return;
             if ((_pressedMouseFlags & SoftSledNative.PTR_FLAGS_BUTTON1) != 0)
                 freeRdpClient.SendMouse(SoftSledNative.PTR_FLAGS_BUTTON1, (ushort)Math.Max(_lastSentRX, 0), (ushort)Math.Max(_lastSentRY, 0));
