@@ -362,6 +362,7 @@ namespace SoftSledWPF.Components.Shell {
                 ChkFullScreen.IsChecked        = _config.RunFullScreen;
                 ChkCloseOnWmcClose.IsChecked   = _config.CloseOnWmcClose;
                 ChkKeepScreenAwake.IsChecked   = _config.KeepScreenAwake;
+                ChkNativeScreensaver.IsChecked = _config.EnableNativeScreensaver;
                 ChkMediaMode.IsChecked         = _config.MediaPlaybackModeEnabled;
                 ChkMinimizeToTray.IsChecked    = _config.MinimizeToTray;
                 ChkBootTray.IsChecked          = _config.BootStartMode == BootStartMode.Tray;
@@ -379,6 +380,7 @@ namespace SoftSledWPF.Components.Shell {
                 ChkPopups.IsChecked            = _config.EnablePopups;
                 ChkToolbar.IsChecked           = _config.EnableToolbar;
                 ChkMouseInput.IsChecked        = _config.EnableMouseInput;
+                ChkTouchGestures.IsChecked     = _config.EnableTouchGestures;
                 ChkLogDevCaps.IsChecked        = _config.LogDevCapsChannel;
                 ChkLogMcxSess.IsChecked        = _config.LogMcxSessChannel;
                 ChkLogAvCtrl.IsChecked         = _config.LogAvCtrlChannel;
@@ -525,6 +527,7 @@ namespace SoftSledWPF.Components.Shell {
             _config.RunFullScreen           = ChkFullScreen.IsChecked == true;
             _config.CloseOnWmcClose         = ChkCloseOnWmcClose.IsChecked == true;
             _config.KeepScreenAwake         = ChkKeepScreenAwake.IsChecked == true;
+            _config.EnableNativeScreensaver = ChkNativeScreensaver.IsChecked == true;
             _config.MediaPlaybackModeEnabled = ChkMediaMode.IsChecked == true;
             _config.Enable3DAcceleration    = ChkAcceleration.IsChecked == true;
             _config.EnableRemoteRendering   = ChkRemoteRendering.IsChecked == true;
@@ -539,6 +542,7 @@ namespace SoftSledWPF.Components.Shell {
             _config.EnablePopups            = ChkPopups.IsChecked == true;
             _config.EnableToolbar           = ChkToolbar.IsChecked == true;
             _config.EnableMouseInput        = ChkMouseInput.IsChecked == true;
+            _config.EnableTouchGestures     = ChkTouchGestures.IsChecked == true;
             _config.LogDevCapsChannel       = ChkLogDevCaps.IsChecked == true;
             _config.LogMcxSessChannel       = ChkLogMcxSess.IsChecked == true;
             _config.LogAvCtrlChannel        = ChkLogAvCtrl.IsChecked == true;

@@ -7,15 +7,18 @@ namespace SoftSled.Components.Configuration {
 
     class SoftSledConfigManager {
         static string XML_Path = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + "\\Config.xml";
+        static readonly object _gate = new object();     // read and written from several threads
 
-        public static SoftSledConfig ReadConfig() {
+        public static SoftSledConfig ReadConfig() { lock (_gate) return ReadConfigCore(); }
+
+        private static SoftSledConfig ReadConfigCore() {
             SoftSledConfig config;
 
             if (!File.Exists(XML_Path)) {
                 // Config file does not exist, create a default one.
 
                 config = new SoftSledConfig();
-                WriteConfig(config);
+                WriteConfigCore(config);
 
             }
 
@@ -32,7 +35,9 @@ namespace SoftSled.Components.Configuration {
             return config;
         }
 
-        public static void WriteConfig(SoftSledConfig config) {
+        public static void WriteConfig(SoftSledConfig config) { lock (_gate) WriteConfigCore(config); }
+
+        private static void WriteConfigCore(SoftSledConfig config) {
             if (config == null)
                 throw new ArgumentNullException("config");
 

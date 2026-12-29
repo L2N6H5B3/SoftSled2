@@ -169,6 +169,8 @@ namespace SoftSledWPF.Components.Shell {
             try {
                 var cfg = SoftSledConfigManager.ReadConfig();
                 _mouseEnabled = cfg.EnableMouseInput;
+                _touchEnabled = cfg.EnableTouchGestures;
+                ApplyTouchPolicy();
                 ApplyMouseCursorPolicy();
             } catch { /* config file missing — leave defaults */ }
         }
@@ -227,6 +229,7 @@ namespace SoftSledWPF.Components.Shell {
 
             Key k = (e.Key == Key.System) ? e.SystemKey : e.Key;
             if (k == Key.None) return false;
+            if (!release) _touch?.Stop();       // a flick must not carry on under a key
 
             // Windows changes its volume itself; WMC would only show a wrong level.
             if (IsVolumeKey(k)) {
@@ -285,6 +288,11 @@ namespace SoftSledWPF.Components.Shell {
         /// extended (E0). Used for both McxSess-bound commands and the few buttons
         /// WMC doesn't bind (sent as built-in shortcuts, e.g. skip = Ctrl+F).</summary>
         public bool SendScanCodeChordToWmc(int[] codes) {
+            _touch?.Stop();
+            return SendChord(codes);
+        }
+
+        private bool SendChord(int[] codes) {
             if (!_sessionActive || freeRdpClient == null || codes == null || codes.Length == 0) return false;
             _splashController?.PointerIdle();
             for (int i = 0; i < codes.Length; i++)
@@ -441,6 +449,7 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseMove(object sender, MouseEventArgs e) {
+            if (IsFromTouch(e)) return;
             if (RemoteUiPointer(e, out Point pt)) {
                 ShowCursorAndArmHide();
                 _splashController.PointerMove(pt);
@@ -453,6 +462,7 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseDown(object sender, MouseButtonEventArgs e) {
+            if (IsFromTouch(e)) return;
             if (RemoteUiPointer(e, out Point pt)) {
                 ShowCursorAndArmHide();
                 MouseInputLayer.Focus();
@@ -493,6 +503,7 @@ namespace SoftSledWPF.Components.Shell {
         }
 
         private void RdpDisplay_MouseUp(object sender, MouseButtonEventArgs e) {
+            if (IsFromTouch(e)) return;
             if (RemoteUiPointer(e, out Point pt)) {
                 _splashController.PointerButton(pt, PointerButtonOf(e.ChangedButton), false);
                 return;
@@ -842,7 +853,9 @@ namespace SoftSledWPF.Components.Shell {
             // OnLoaded so toggling it in settings between sessions takes
             // effect without an app restart.
             _mouseEnabled = config.EnableMouseInput;
+            _touchEnabled = config.EnableTouchGestures;
             AttachMouseHandlers();
+            AttachTouch();
             if (!config.IsPaired) {
                 m_logger.LogInfo("Extender is not paired!");
                 HideConnectingOverlay();
@@ -921,6 +934,7 @@ namespace SoftSledWPF.Components.Shell {
                 MediaCanvas.SizeChanged -= MediaCanvas_SizeChanged;
             } catch { }
             DetachMouseHandlers();
+            DetachTouch();
             _pressedMouseFlags = 0;
             _pressedXFlags = 0;
             _lastSentRX = -1; _lastSentRY = -1;

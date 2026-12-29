@@ -114,7 +114,7 @@ namespace SoftSled.Components.Extender {
             #region Display ###################################################
 
             Capabilities.Add(new DeviceCapability("MAR", "Are over-scan margins needed?", "Display", config.EnableOverscanMargin));
-            Capabilities.Add(new DeviceCapability("SCR", "Is a native screensaver required?", "Display", true));
+            Capabilities.Add(new DeviceCapability("SCR", "Is a native screensaver required?", "Display", config.EnableNativeScreensaver));
             Capabilities.Add(new DeviceCapability("WID", "Is wide screen enabled?", "Display", (float)config.SessionWidth/(float)config.SessionHeight > 1.5));
             Capabilities.Add(new DeviceCapability("WIN", "Is window mode allowed?", "Display", false));
             Capabilities.Add(new DeviceCapability("SDM", "Is a screen data mode workaround needed? (Not Supported on Win7+)", "Display", false));

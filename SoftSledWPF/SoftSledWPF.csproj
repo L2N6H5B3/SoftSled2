@@ -317,6 +317,7 @@
     <Compile Include="Components\Splash\Objects\SplashVideoSource.cs" />
     <Compile Include="Components\Splash\SplashController.cs" />
     <Compile Include="Components\Splash\SplashController.Pointer.cs" />
+    <Compile Include="Components\Splash\SplashController.Pan.cs" />
     <Compile Include="Components\Splash\SplashPointerMessage.cs" />
     <Compile Include="Components\Splash\SplashObjectRegistry.cs" />
     <Compile Include="Components\Splash\SplashPayloadReader.cs" />
@@ -364,6 +365,10 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Components\Shell\VolumeOverlay.cs" />
+    <Compile Include="Components\Shell\TouchGestures.cs" />
+    <Compile Include="Components\Shell\ExtenderSessionControl.Touch.cs">
+      <DependentUpon>ExtenderSessionControl.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Components\Shell\ExtenderSessionControl.Volume.cs">
       <DependentUpon>ExtenderSessionControl.xaml</DependentUpon>
     </Compile>

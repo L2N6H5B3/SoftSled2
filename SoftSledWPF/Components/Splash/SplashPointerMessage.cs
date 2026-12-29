@@ -15,6 +15,10 @@ namespace SoftSled.Components.Splash {
     /// see <see cref="InputCallback"/>, <see cref="InputRouter"/> and
     /// <see cref="ContextFor"/>. WMC ignores a message for an object that isn't
     /// an input router.</para>
+    ///
+    /// <para>An add-in runs in a process of its own (ehexthost) and does announce
+    /// its input router to us, so its address comes from that: see
+    /// SplashController.DispatchInputRouter.</para>
     /// </summary>
     internal static class SplashPointerMessage {
 
@@ -60,24 +64,27 @@ namespace SoftSled.Components.Splash {
         /// <summary>
         /// Positions are in the item's own pixels (x, y for the target; naturalX,
         /// naturalY for the item actually under the pointer, which differs while a
-        /// button is held). Little-endian: the connection is local to WMC's PC.
+        /// button is held). Little-endian for WMC itself, whose connection is local
+        /// to its PC; big-endian for an add-in, whose connection is the one to us.
         /// </summary>
-        public static byte[] Build(uint message, uint target, int x, int y,
+        public static byte[] Build(uint callback, uint router, bool bigEndian, uint message, uint target, int x, int y,
                                    uint natural, int naturalX, int naturalY,
                                    int screenX, int screenY,
                                    uint button, int wheelDelta) {
             var buf = new byte[OuterSize + InnerSize];
             int p = 0;
+            void Put16(int v) {
+                buf[p++] = (byte)(bigEndian ? v >> 8 : v);
+                buf[p++] = (byte)(bigEndian ? v : v >> 8);
+            }
             void Put(uint v) {
-                buf[p++] = (byte)v;
-                buf[p++] = (byte)(v >> 8);
-                buf[p++] = (byte)(v >> 16);
-                buf[p++] = (byte)(v >> 24);
+                Put16((int)(bigEndian ? v >> 16 : v & 0xFFFF));
+                Put16((int)(bigEndian ? v & 0xFFFF : v >> 16));
             }
             Put((uint)buf.Length);                          // cbSize
             Put(0);                                         // nMsg = OnInput
-            Put(InputCallback);                             // idObjectSubject
-            Put(InputRouter);                               // target
+            Put(callback);                                  // idObjectSubject
+            Put(router);                                    // target
             Put((uint)InnerSize << 16 | (uint)OuterSize);   // inputInfo: size, offset
 
             Put(InnerSize);                                 // cbSize
@@ -98,7 +105,52 @@ namespace SoftSled.Components.Splash {
             // (Gadget.AccSimulateClick) sends 0 as well.
             Put(0);
             Put(button);
-            Put((uint)(ushort)(short)Math.Max(short.MinValue, Math.Min(short.MaxValue, wheelDelta)));
+            Put16((short)Math.Max(short.MinValue, Math.Min(short.MaxValue, wheelDelta)));
+            return buf;
+        }
+
+        // WMC's GestureType and GestureFlags.
+        public const uint TouchStart = 1, TouchEnd = 2, Pan = 4;
+        public const uint PanBegin = 1, PanEnd = 2, PanInertia = 4;
+
+        private const int GestureSize = 52, GestureInput = 5;
+
+        /// <summary>
+        /// A finger on the screen, as Windows 7's touch would report it. In order:
+        /// TouchStart; Pan with PanBegin; any number of Pan with no flags (WMC drops
+        /// them without the begin); Pan with PanEnd, plus PanInertia after a flick;
+        /// TouchEnd. <paramref name="sequence"/> is the same for all of them.
+        ///
+        /// <para>x and y are in WMC's window, or for a flick the speed in pixels a
+        /// second. WMC then slows the list down by itself.</para>
+        /// </summary>
+        public static byte[] BuildGesture(uint callback, uint router, bool bigEndian, uint type, uint flags,
+                                          uint sequence, uint target, int x, int y, int itemX, int itemY) {
+            var buf = new byte[OuterSize + GestureSize];
+            int p = 0;
+            void Put(uint v, bool swap) {
+                for (int i = 0; i < 4; i++) buf[p++] = (byte)(v >> (swap ? 24 - 8 * i : 8 * i));
+            }
+            Put((uint)buf.Length, bigEndian);                          // cbSize
+            Put(0, bigEndian);                                         // nMsg = OnInput
+            Put(callback, bigEndian);                                  // idObjectSubject
+            Put(router, bigEndian);                                    // target
+            Put((uint)GestureSize << 16 | (uint)OuterSize, bigEndian); // inputInfo: size, offset
+
+            Put(GestureSize, bigEndian);                               // cbSize
+            Put(0, bigEndian);                                         // nMsg
+            Put(0, bigEndian);                                         // idObjectSubject
+            Put(0, bigEndian);                                         // ownerCookie
+            Put(GestureInput, bigEndian);                              // ownerMessage
+            Put(target, bigEndian);
+            Put(type, bigEndian);
+            Put(flags, bigEndian);
+            Put(sequence, bigEndian);
+            // For TouchStart and TouchEnd WMC forgets to swap the points
+            // (InputManager.OnInput starts at the end of the message).
+            bool big = bigEndian && type == Pan;
+            Put((uint)x, big); Put((uint)y, big);
+            Put((uint)itemX, big); Put((uint)itemY, big);
             return buf;
         }
     }

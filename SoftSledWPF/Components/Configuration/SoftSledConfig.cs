@@ -27,6 +27,8 @@ namespace SoftSled.Components.Configuration {
         // Connect through the SoftSled relay when the WMC PC has one (installed
         // by Host Setup); falls back to the normal connection. See RelayFinder.
         public bool UseRelay = true;
+        // SCR devcap: tell Media Center the extender has a screensaver of its own (Windows').
+        public bool EnableNativeScreensaver = true;
         public bool Enable2DAnimations = true;
         // When true (default) video is composited on the GPU via a
         // Direct3D9Ex-backed D3DImage (D3DImagePresenter). When false, video
@@ -55,6 +57,9 @@ namespace SoftSled.Components.Configuration {
         public bool EnablePopups   = true;
         public bool EnableToolbar  = true;
         public bool EnableMouseInput = true;
+        // Touch screens: drags, flicks and double taps sent as remote buttons, or to the
+        // list itself (TouchGestures). Off: touch only acts as a mouse.
+        public bool EnableTouchGestures = true;
         public bool EnableSplashAudio = true;
         // Remote Rendering: draw the video as part of Media Center's own screens,
         // everywhere it asks for it, instead of on one separate plane. Experimental.

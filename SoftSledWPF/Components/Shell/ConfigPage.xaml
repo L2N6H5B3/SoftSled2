@@ -239,6 +239,14 @@
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Keep screen awake while running"
                                       Click="OnConfigChanged"/>
+                            <CheckBox x:Name="ChkNativeScreensaver"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="Native screensaver"
+                                      Click="OnConfigChanged"/>
+                            <TextBlock Style="{StaticResource WmcBodyStyle}"
+                                       Foreground="{StaticResource WmcSubtleTextBrush}"
+                                       Margin="48,2,0,0" FontSize="15"
+                                       Text="Tells Media Center this device has a screensaver of its own. Takes effect the next time you connect."/>
 
                             <TextBlock Style="{StaticResource WmcSectionHeaderStyle}" Text="PLAYBACK"/>
                             <CheckBox x:Name="ChkMediaMode"
@@ -355,6 +363,10 @@
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Enable Remote Rendering"
                                       Click="OnConfigChanged"/>
+                            <TextBlock Style="{StaticResource WmcBodyStyle}"
+                                       Foreground="{StaticResource WmcSubtleTextBrush}"
+                                       Margin="48,2,0,0" FontSize="15"
+                                       Text="Smoother, with full animations, and works best on a fast network. Off: lighter on this PC, and most reliable. Both work with touch, mouse and remote."/>
                             <CheckBox x:Name="ChkDrawVideoInScene"
                                       Style="{StaticResource WmcCheckBoxStyle}"
                                       Content="Draw video inside the menus (experimental)"
@@ -486,8 +498,16 @@
                                       Click="OnConfigChanged"/>
                             <CheckBox x:Name="ChkMouseInput"
                                       Style="{StaticResource WmcCheckBoxStyle}"
-                                      Content="Enable mouse input"
+                                      Content="Enable touch / mouse input"
                                       Click="OnConfigChanged"/>
+                            <CheckBox x:Name="ChkTouchGestures"
+                                      Style="{StaticResource WmcCheckBoxStyle}"
+                                      Content="Touch gestures"
+                                      Click="OnConfigChanged"/>
+                            <TextBlock Style="{StaticResource WmcBodyStyle}"
+                                       Foreground="{StaticResource WmcSubtleTextBrush}"
+                                       Margin="48,2,0,0" FontSize="15"
+                                       Text="For touch screens. Drag or flick through menus, hold for more info, tap with two fingers to go back. During video, drag sideways or double-tap a side to skip, and double-tap the centre to pause."/>
 
                             <TextBlock Style="{StaticResource WmcSectionHeaderStyle}" Text="GUI RESOLUTION"/>
                             <Button x:Name="BtnResolution"

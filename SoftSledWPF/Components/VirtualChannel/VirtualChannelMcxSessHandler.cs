@@ -369,8 +369,8 @@ namespace SoftSled.Components.VirtualChannel {
                                     } else {
                                         var codes = new int[arity];
                                         for (int k = 0; k < arity; k++) {
-                                            int sc = DataUtilities.Get4ByteInt(
-                                                incomingBuff, scanTableStart + ((scanIdx + k) * 4));
+                                            int sc = NormalizeWireScanCode(DataUtilities.Get4ByteInt(
+                                                incomingBuff, scanTableStart + ((scanIdx + k) * 4)));
                                             codes[k] = sc;
                                             if (k > 0) keystroke += "+";
                                             keystroke += DecodeScanCode(sc);
@@ -449,6 +449,15 @@ namespace SoftSled.Components.VirtualChannel {
 
             }
         }
+
+        /// <summary>
+        /// WMC's binding table marks extended (E0) keys with bit 0x10000 (e.g.
+        /// LWIN = 0x1005B, PageUp = 0x10049); SoftSled's scan codes use 0x100.
+        /// Without this, the Start command (LWIN+LALT+ENTER) went out with a
+        /// non-extended 0x5B — not the Windows key — and did nothing.
+        /// </summary>
+        private static int NormalizeWireScanCode(int sc) =>
+            (sc & 0x10000) != 0 ? (sc & ~0x10000) | 0x100 : sc;
 
         /// <summary>
         /// Translate a PS/2 Set-1 keyboard scan code (as carried in the

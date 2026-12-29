@@ -48,6 +48,14 @@ namespace SoftSled.Components.Splash {
         /// <summary>Push the next chunk of VC bytes through the parser.</summary>
         public void Push(byte[] chunk, int offset, int length) {
             if (chunk == null || length <= 0) return;
+            // Usually a picture arrives as one chunk, up to 8 MB: use that array as it
+            // is. The sender gives each chunk its own array and doesn't touch it again.
+            if (_state == WireState.AwaitingBufferPayload && Available == 0 && offset == 0
+                && length == chunk.Length && (uint)length == _pendingBufferInfo.CbSizeBuffer) {
+                _state = WireState.AwaitingCommand;
+                Emit(chunk);
+                return;
+            }
             Append(chunk, offset, length);
             DrainStateMachine();
         }
@@ -249,7 +257,10 @@ namespace SoftSled.Components.Splash {
             // reference indefinitely without pinning our growing _buf.
             byte[] copy = new byte[length];
             if (length > 0) Buffer.BlockCopy(source, offset, copy, 0, length);
+            Emit(copy);
+        }
 
+        private void Emit(byte[] payload) {
             BufferKind kind;
             if (_pendingBufferInfo.IdBuffer != 0) {
                 kind = BufferKind.DataBuffer;
@@ -265,7 +276,7 @@ namespace SoftSled.Components.Splash {
                 IdContextDst = _pendingBufferInfo.IdContextDest,
                 IdBuffer     = _pendingBufferInfo.IdBuffer,
                 NFlags       = _pendingBufferInfo.NFlags,
-                Payload      = copy,
+                Payload      = payload,
             };
             try { BufferReady?.Invoke(this, args); } catch (Exception ex) {
                 RaiseParseError("Consumer threw: " + ex.Message);

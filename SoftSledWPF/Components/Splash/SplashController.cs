@@ -1274,6 +1274,11 @@ namespace SoftSled.Components.Splash {
                 _playingAnimations.Clear();
                 _animClock.Reset(); // re-zero so the next session's StartTimeMs is 0
 
+                // WMC's Shutdown never arrives on a local exit, so stop the
+                // sound worker here too or its thread outlives the session.
+                try { _soundPlayer?.Dispose(); } catch { }
+                _soundPlayer = null;
+
                 StopVideoRectPolling();   // drop the per-frame PiP rect hook
                 _videoBoundVisualHandle = 0;
                 _videoBoundLastRect = Rect.Empty;
@@ -1285,6 +1290,9 @@ namespace SoftSled.Components.Splash {
                 _idContextApp    = 0;
                 _idContextRender = 0;
                 ResetPointer();
+                ResetPan();
+                _pointerRouters.Clear();
+                _pointerRouter = null;
                 _pointerIdleTimer?.Stop();
                 _pointerLogged = false;
                 // Back to the default handle bit-split until the next
@@ -1543,8 +1551,10 @@ namespace SoftSled.Components.Splash {
                 return;
             }
 
-            string subjClass = ClassifySubject(subj);
-            _dumper?.OnEvent($"Msg subj=0x{subj:X8} ({subjClass}) msgid={msgid} size={size}");
+            _registry.TryGetObject(subj, out var obj);
+            // The class name is only for logs: building it for every message was a
+            // good part of the cost of a page's batch of several thousand.
+            _dumper?.OnEvent($"Msg subj=0x{subj:X8} ({ClassifySubject(subj)}) msgid={msgid} size={size}");
 
             // Loud trace for any message targeting a registered
             // dynamic-surface / video-pool handle. WMC's PiP-position
@@ -1554,7 +1564,7 @@ namespace SoftSled.Components.Splash {
             // immediately visible in the captured log (task #178).
             if (IsDynamicSurfaceOrPool(subj)) {
                 _logger?.LogInfo($"[splash] [DYNAMIC-{(IsDynamicSurface(subj) ? "SURFACE" : "POOL")}-TRACE] " +
-                                 $"subj=0x{subj:X8} class={subjClass} msgid={msgid} size={size}");
+                                 $"subj=0x{subj:X8} class={ClassifySubject(subj)} msgid={msgid} size={size}");
             }
 
             // Slice 1 dispatch — keyed on the *subject's* class, not on
@@ -1565,12 +1575,12 @@ namespace SoftSled.Components.Splash {
             // The broker is special: subject == 0 means "the broker class
             // singleton" (spec 2.2.4.3). _idObjectSubject also frequently
             // equals an actual broker handle the server has assigned us.
-            if (subj == 0 || subjClass == "Broker") {
+            if (subj == 0 || obj?.Kind == SplashClassKind.Broker) {
                 DispatchBroker(rdr, msgid);
                 return;
             }
 
-            if (_registry.TryGetObject(subj, out var obj)) {
+            if (obj != null) {
                 // Class-bootstrap pattern: msgid=11 with body=8 is the
                 // post-construction "Create" finalisation (priv_objcb +
                 // priv_ctxcb) for nearly every class. We don't need to
@@ -1912,6 +1922,7 @@ namespace SoftSled.Components.Splash {
                 _playingAnimations.Remove(destroyedAnim);
             }
             _videoDrawByRb.Remove(idObject);
+            PointerRouterGone(idObject);
             RemoveVideoDrawTarget(idObject, "visual destroyed");
             ReportPipCandidateDeath(idObject);
             // If the destroyed object is the Visual we currently lock the
@@ -2365,8 +2376,10 @@ namespace SoftSled.Components.Splash {
                     break;
                 case 20: // Visual_SetPosition (Vector3)
                     if (rdr.Remaining >= 12) {
+                        float oldX = v.PosX, oldY = v.PosY;
                         rdr.ReadVector3(out v.PosX, out v.PosY, out v.PosZ);
                         v.ApplyTransform();
+                        PanWatch(v, oldX, oldY);
                         // No descendant opacity re-evaluation: effective
                         // opacity is no longer position-dependent (the old
                         // Parent.PosX / GrandParent.PosX hide rules were
@@ -4797,8 +4810,10 @@ namespace SoftSled.Components.Splash {
             if (!_registry.TryGetObject(a.TargetVisual, out var obj) || !(obj is SplashVisual v)) return;
             switch (a.Kind) {
                 case Objects.AnimationKind.Position:
+                    float fromX = v.PosX, fromY = v.PosY;
                     v.PosX = kf.VecX; v.PosY = kf.VecY; v.PosZ = kf.VecZ;
                     v.ApplyTransform();
+                    PanWatch(v, fromX, fromY);
                     // NOTE: no descendant opacity re-evaluation here. The
                     // position-dependent hide rules that once required it
                     // (Parent.PosX / GrandParent.PosX in
@@ -4921,18 +4936,21 @@ namespace SoftSled.Components.Splash {
                 switch (format) {
                     case 0x00208888u: // ARGB32
                     case 0x00200000u: // Bpp32 (assume ARGB)
-                        for (int y = 0; y < height; y++) {
-                            int srow = y * srcStride;
-                            int drow = y * width * pxBytes;
-                            for (int x = 0; x < width; x++) {
-                                int si = srow + x * pxBytes;
-                                int di = drow + x * pxBytes;
-                                if (si + 3 >= src.Length) return;
-                                byte a = src[si + 0], r = src[si + 1], g = src[si + 2], b = src[si + 3];
-                                bgra[di + 0] = b;
-                                bgra[di + 1] = g;
-                                bgra[di + 2] = r;
-                                bgra[di + 3] = a;
+                        // Whole pixels with a byte reverse (A,R,G,B -> B,G,R,A),
+                        // instead of four bounds-checked byte copies; this ran on the UI
+                        // thread and holds up frames. Same result.
+                        unsafe {
+                            fixed (byte* sp = src) fixed (byte* dp = bgra) {
+                                for (int y = 0; y < height; y++) {
+                                    int srow = y * srcStride;
+                                    if (srow + width * pxBytes > src.Length) return;
+                                    uint* s = (uint*)(sp + srow);
+                                    uint* d = (uint*)(dp + y * width * pxBytes);
+                                    for (int x = 0; x < width; x++) {
+                                        uint v = s[x];
+                                        d[x] = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+                                    }
+                                }
                             }
                         }
                         break;
@@ -5994,11 +6012,22 @@ namespace SoftSled.Components.Splash {
         }
 
         // -------- InputRouter (Splash::Desktop::InputRouter) --------
-        // Not in MS-RRSP2 spec. Observed during shell init: 2 messages
-        // (msgid=1, 2; both 8-byte body) on a single instance, never
-        // touched again. Configuration only — no rendering side effects.
+        // Not in MS-RRSP2 spec. An add-in creates one when it starts, to say
+        // where the mouse has to be reported for its items (WMC's own router is
+        // on a connection we don't see: SplashPointerMessage).
+        //   0 = UnRegisterWithInputSource ()
+        //   1 = RegisterWithInputSource   (idGroup u32, idSource u32 = WMC's form)
+        //   2 = Create                    (objic u32, ctxic u32: callback and context)
         private void DispatchInputRouter(ISplashObject obj, SplashPayloadReader rdr, int msgid) {
-            _dumper?.OnEvent($"  InputRouter ir=0x{obj.Handle:X8} msgid={msgid} rem={rdr.Remaining} (Splash::Desktop — spec undocumented, ack only)");
+            if (msgid == 2 && rdr.Remaining >= 8) {
+                uint callback = rdr.ReadU32();
+                PointerRouterCreated(obj.Handle, callback, rdr.ReadU32());
+            } else if (msgid == 1 && rdr.Remaining >= 8) {
+                PointerRouterRegistered(obj.Handle, rdr.ReadU32());
+            } else if (msgid == 0) {
+                PointerRouterGone(obj.Handle);
+            }
+            _dumper?.OnEvent($"  InputRouter ir=0x{obj.Handle:X8} msgid={msgid} rem={rdr.Remaining} (Splash::Desktop — spec undocumented)");
         }
 
         // -------- DesktopManager (Splash::Desktop::DesktopManager) --------

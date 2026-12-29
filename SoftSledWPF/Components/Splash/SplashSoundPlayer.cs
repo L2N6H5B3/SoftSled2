@@ -37,6 +37,31 @@ namespace SoftSled.Components.Splash {
         private readonly List<ActivePlay> _active = new List<ActivePlay>();
         private bool _disposed;
 
+        // Starting a sound opens the sound device, which can take a while. Called from
+        // the UI thread, that holds up the animation the sound goes with. So Play /
+        // Stop / Dispose run in order on one worker.
+        private readonly System.Collections.Concurrent.BlockingCollection<Action> _work
+            = new System.Collections.Concurrent.BlockingCollection<Action>();
+        private System.Threading.Thread _worker;
+        private volatile bool _closing;
+
+        /// <summary>False if closed: it won't run.</summary>
+        private bool Run(Action a) {
+            lock (_work) {
+                if (_work.IsAddingCompleted) return false;
+                if (_worker == null) {
+                    _worker = new System.Threading.Thread(() => {
+                        foreach (var w in _work.GetConsumingEnumerable()) {
+                            try { w(); } catch (Exception ex) { _log?.LogError("[splash-audio] " + ex.Message); }
+                        }
+                    }) { IsBackground = true, Name = "SoftSled-UiSounds" };
+                    _worker.Start();
+                }
+                _work.Add(a);
+                return true;
+            }
+        }
+
         // Default fallback format — matches WmcFastpathAudioPlayer so any
         // raw-PCM payload that the WAV parser doesn't accept still has a
         // reasonable chance of sounding right.
@@ -62,7 +87,12 @@ namespace SoftSled.Components.Splash {
         /// </summary>
         public void Play(uint soundHandle, byte[] bytes,
                          int sampleRate = 0, int bitsPerSample = 0, int channels = 0) {
-            if (_disposed || bytes == null || bytes.Length == 0) return;
+            if (_closing || bytes == null || bytes.Length == 0) return;
+            Run(() => PlayNow(soundHandle, bytes, sampleRate, bitsPerSample, channels));
+        }
+
+        private void PlayNow(uint soundHandle, byte[] bytes, int sampleRate, int bitsPerSample, int channels) {
+            if (_disposed) return;
 
             bool plausible = sampleRate >= 8000 && sampleRate <= 192000
                              && (bitsPerSample == 8 || bitsPerSample == 16)
@@ -135,6 +165,11 @@ namespace SoftSled.Components.Splash {
         /// Stop tears down every matching one.
         /// </summary>
         public void Stop(uint soundHandle) {
+            if (_closing) return;
+            Run(() => StopNow(soundHandle));
+        }
+
+        private void StopNow(uint soundHandle) {
             if (_disposed) return;
             List<ActivePlay> toStop = null;
             lock (_lock) {
@@ -159,11 +194,19 @@ namespace SoftSled.Components.Splash {
             if (e.Exception != null) {
                 _log?.LogError($"[splash-audio] playback stopped with error: {e.Exception.Message}");
             }
-            SafeDispose(entry.Output);
-            SafeDispose(entry.Reader);
+            // This is the output's own thread now: let the worker close it.
+            Action close = () => { SafeDispose(entry.Output); SafeDispose(entry.Reader); };
+            if (!Run(close)) close();
         }
 
         public void Dispose() {
+            if (_closing) return;
+            _closing = true;
+            Run(DisposeNow);
+            lock (_work) { _work.CompleteAdding(); }
+        }
+
+        private void DisposeNow() {
             ActivePlay[] snapshot;
             lock (_lock) {
                 if (_disposed) return;
