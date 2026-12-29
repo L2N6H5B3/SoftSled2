@@ -154,8 +154,9 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         /// colorRange its AVColorRange (as ints) so the deferred YUV→BGRA
         /// conversion (<see cref="Yuv420ToBgra"/>) can pick the correct matrix
         /// (BT.709 for HD, BT.601 for SD) and range instead of swscale's BT.601
-        /// default — otherwise HD H.264 (BT.709) renders with shifted colour.</summary>
-        public event Action<IntPtr, int, int, int, long, int, int> OnFrame;
+        /// default — otherwise HD H.264 (BT.709) renders with shifted colour.
+        /// The last value is the driftMs its packet was submitted with.</summary>
+        public event Action<IntPtr, int, int, int, long, int, int, long> OnFrame;
 
         public LibAvVideoPushDecoder(AVCodecID codecId, int clockHz, Logger log) {
             _codecId = codecId;
@@ -210,11 +211,44 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             _worker.Start();
         }
 
-        public void SubmitPacket(byte[] data, uint rtpTs) {
+        // The host cuts a transport stream's H.264 frames into 8 KB pieces that share
+        // one timestamp and sends each as if it were a whole frame (native recordings
+        // arrive a frame at a time). Decoding a piece on its own gives a green picture,
+        // so a full piece is held until its frame ends: a shorter piece, or a new
+        // timestamp. Any other size goes straight through.
+        private const int PieceBytes = 8192;
+        private readonly object _joinLock = new object();
+        private System.IO.MemoryStream _partial;
+        private uint _partialTs;
+        private long _partialDrift;
+
+        /// <summary>Feed one unit from the wire. Any thread.</summary>
+        /// <param name="driftMs">Content time minus wire time for this unit, handed
+        /// back with its frame. It must travel with the frame: a pause changes it
+        /// while seconds of older video are still waiting to be decoded.</param>
+        public void SubmitPacket(byte[] data, uint rtpTs, long driftMs) {
             if (_disposed || data == null || data.Length == 0) return;
+            if (_codecId != AVCodecID.AV_CODEC_ID_H264) { Enqueue(data, rtpTs, driftMs); return; }
+            lock (_joinLock) {
+                if (_partial != null && _partialTs != rtpTs) SendPartial();
+                bool full = data.Length == PieceBytes;
+                if (_partial == null && !full) { Enqueue(data, rtpTs, driftMs); return; }
+                if (_partial == null) { _partial = new System.IO.MemoryStream(); _partialTs = rtpTs; _partialDrift = driftMs; }
+                _partial.Write(data, 0, data.Length);
+                if (!full) SendPartial();
+            }
+        }
+
+        private void SendPartial() {
+            byte[] whole = _partial.ToArray();
+            _partial = null;
+            Enqueue(whole, _partialTs, _partialDrift);
+        }
+
+        private void Enqueue(byte[] data, uint rtpTs, long driftMs) {
             Interlocked.Increment(ref _statPktsIn);
             Interlocked.Add(ref _statBytesIn, data.Length);
-            if (!_queue.TryAdd(new QueuedPacket { Data = data, RtpTs = rtpTs })) {
+            if (!_queue.TryAdd(new QueuedPacket { Data = data, RtpTs = rtpTs, DriftMs = driftMs })) {
                 // Queue saturated (backpressure + the BFR occupancy report should
                 // prevent this — a full 2048-deep queue is ~80 s of coded video).
                 // Drop the INCOMING packet rather than pulling one off the decode
@@ -248,6 +282,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         /// deferred to the worker thread via <c>_flushRequested</c>.</summary>
         public void Flush() {
             if (_disposed) return;
+            lock (_joinLock) _partial = null;
             while (_queue.TryTake(out _)) { }
             Interlocked.Exchange(ref _flushRequested, 1);
         }
@@ -342,6 +377,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                 pkt->pts = qp.RtpTs;
                 pkt->dts = qp.RtpTs;
                 pkt->flags = 0;
+                _ctx->reordered_opaque = qp.DriftMs;   // libav copies it to this packet's frame
                 int ret = ffmpeg.avcodec_send_packet(_ctx, pkt);
                 if (ret < 0 && ret != ffmpeg.AVERROR(ffmpeg.EAGAIN)) {
                     _log?.LogDebug($"[libav-vpush] send_packet ret={AvStrError(ret)}");
@@ -461,7 +497,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                 Interlocked.Increment(ref _framesDecoded);
                 // stride param carries the luma stride (= width); the pacer derives
                 // the chroma plane geometry from width/height.
-                try { OnFrame?.Invoke((IntPtr)dst, w, w, h, ptsMs, csp, rng); }
+                try { OnFrame?.Invoke((IntPtr)dst, w, w, h, ptsMs, csp, rng, frame->reordered_opaque); }
                 catch (Exception ex) { _log?.LogError($"[libav-vpush] OnFrame threw: {ex.Message}"); }
             }
         }
@@ -601,6 +637,7 @@ namespace SoftSled.Components.AudioVisual.Utilities {
         private struct QueuedPacket {
             public byte[] Data;
             public uint RtpTs;
+            public long DriftMs;
         }
     }
 }

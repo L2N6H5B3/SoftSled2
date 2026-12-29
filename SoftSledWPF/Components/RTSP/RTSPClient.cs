@@ -223,6 +223,9 @@ namespace SoftSled.Components.RTSP {
         // RTP-Info header (-1 = not seen). Each is its OWN stream's RTP clock.
         private long _audioRtpInfoRtptime = -1L;
         private long _videoRtpInfoRtptime = -1L;
+        // Position (ms) those timestamps stand for: the PLAY reply's Range: npt=.
+        private long _playNptMs;
+        private readonly L16Depacketizer l16Depacketizer;
 
         // Incremented every time a PLAY response's RTP-Info is parsed (initial
         // PLAY + every seek / trick-play PLAY). Lets the controller tell post-
@@ -263,10 +266,17 @@ namespace SoftSled.Components.RTSP {
             audioReorder = new RtpReorderBuffer("audio",
                 (payload, len, ssrc, seq, ts, marker, pt) => {
                     TrackAudioFormat(pt);
+                    if (IsL16(pt, out var l16)) {
+                        l16Depacketizer.Process(payload, len, ts, l16.ClockHz, L16Channels(l16),
+                            System.Threading.Interlocked.Read(ref _audioRtpInfoRtptime),
+                            System.Threading.Interlocked.Read(ref _playNptMs));
+                        return;
+                    }
                     audioDepacketizer.ProcessWmrptPayload(payload, len, ssrc, seq, ts, marker);
                 },
                 msg => { try { m_logger?.LogInfo(msg); } catch { } },
-                onReset: () => audioDepacketizer.ResetPostLossState());
+                onReset: () => { audioDepacketizer.ResetPostLossState(); l16Depacketizer.Reset(); });
+            l16Depacketizer = new L16Depacketizer(DeliverL16);
             // Dump the WMRTP per-MAU timing fields (header ts vs Send Time vs
             // Correspondence NTP↔RTP vs Decode/Presentation/NPT) for the first
             // few MAUs to the always-on diag log, so we can see which timeline
@@ -647,6 +657,12 @@ namespace SoftSled.Components.RTSP {
                     // WMA rtpmap clock is 1000 (a 1ms tick, NOT the audio rate),
                     // same trap as X-WMF-PF — don't use ClockHz as the rate.
                     if (!isXWmfPf && !isWma) fmt.SampleRateHint = entry.ClockHz;
+                }
+                if (string.Equals(wireCodec, "L16", StringComparison.OrdinalIgnoreCase)) {
+                    fmt.SampleRateHint = entry.ClockHz;
+                    fmt.ChannelsHint = L16Channels(entry);
+                    fmt.BitsPerSampleHint = 16;
+                    fmt.PcmBigEndian = true;
                 }
                 // WMA channels come from the rtpmap "wma/1000/<ch>" encoding
                 // parameter (e.g. "2") when the fmtp didn't carry channels=.
@@ -1314,6 +1330,7 @@ namespace SoftSled.Components.RTSP {
             System.Threading.Interlocked.Exchange(ref _firstAudioContentMs, -1L);
             System.Threading.Interlocked.Exchange(ref _audioRtpInfoRtptime, -1L);
             System.Threading.Interlocked.Exchange(ref _videoRtpInfoRtptime, -1L);
+            System.Threading.Interlocked.Exchange(ref _playNptMs, 0L);
             _pipelinesCommitted = false;
             try { _commitTimer?.Dispose(); } catch { }
             _commitTimer = null;
@@ -1878,6 +1895,16 @@ namespace SoftSled.Components.RTSP {
             return 0;
         }
 
+        /// <summary>"npt=11.104-200.568" → 11104; 0 if it can't be read.</summary>
+        private static long NptStartMs(string range) {
+            string s = (range ?? "").Trim();
+            if (!s.StartsWith("npt=", StringComparison.OrdinalIgnoreCase)) return 0;
+            return double.TryParse(s.Substring(4).Split('-')[0].Trim(),
+                                   System.Globalization.NumberStyles.Float,
+                                   System.Globalization.CultureInfo.InvariantCulture, out double sec)
+                ? (long)Math.Round(sec * 1000) : 0;
+        }
+
         /// <summary>
         /// Parse the PLAY-response <c>RTP-Info</c> header and anchor the
         /// PS muxer's per-stream PTS bases. Format (RFC 2326 §12.33):
@@ -2047,11 +2074,36 @@ namespace SoftSled.Components.RTSP {
             _audioPt = pt;
             if (!changed) return;
             audioDepacketizer.ResetPostLossState();   // never join data across formats
+            l16Depacketizer.Reset();
             lock (_commitLock) {
                 _wireAudioCodec = entry.Codec;
                 _audioClockHz = (uint)Math.Max(0, entry.ClockHz);
             }
             _externalAudioCodecFired = false;
+        }
+
+        private bool IsL16(int pt, out WMFPayloadData entry) =>
+            wmfPayloadDataDict.TryGetValue(pt, out entry)
+            && string.Equals(entry?.Codec, "L16", StringComparison.OrdinalIgnoreCase);
+
+        // "L16/48000/6"; RFC 3551 says one channel when the count is left out.
+        private static int L16Channels(WMFPayloadData entry) =>
+            int.TryParse((entry.EncodingParameters ?? "").Trim(), out int ch) && ch > 0 ? ch : 1;
+
+        private void DeliverL16(byte[] data, uint rtpTs, long contentMs) {
+            var arrived = _externalAudioMauArrived;
+            if (arrived == null) return;
+            if (contentMs >= 0)
+                System.Threading.Interlocked.CompareExchange(ref _firstAudioContentMs, contentMs, -1L);
+            try {
+                if (!_externalAudioCodecFired) {
+                    _externalAudioCodecFired = true;
+                    _externalAudioCodecCommit?.Invoke(BuildExternalAudioFormat("L16", _audioPt));
+                }
+                arrived(data, rtpTs, contentMs);
+            } catch (Exception ex) {
+                try { m_logger?.LogError($"[rtp] L16 sound: {ex.Message}"); } catch { }
+            }
         }
 
         private void TrackVideoFormat(int pt) {
@@ -2427,6 +2479,16 @@ namespace SoftSled.Components.RTSP {
             // Handle Audio with X-WMF-PF Payload
             if (data_received.Channel == audio_data_channel && wmfPayloadDataDict[rtp_payload_type].Codec.Equals("X-WMF-PF")) {
                 CommitAudioPipelineForWireCodec("X-WMF-PF");
+                byte[] rtp_payload = new byte[rtp_payload_len];
+                Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
+                UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
+                audioReorder.Accept(rtp_payload, rtp_payload_len, rtp_ssrc, (ushort)rtp_sequence_number, rtp_timestamp, rtp_marker == 1, rtp_payload_type);
+                return;
+            }
+
+            // Handle Audio with L16 Payload (plain PCM, no WMRTP wrapper)
+            if (data_received.Channel == audio_data_channel && IsL16(rtp_payload_type, out _)) {
+                CommitAudioPipelineForWireCodec("L16");
                 byte[] rtp_payload = new byte[rtp_payload_len];
                 Array.Copy(e.Message.Data, rtp_payload_start, rtp_payload, 0, rtp_payload_len);
                 UpdateRtcpSeqTracking(isAudio: true, (ushort)rtp_sequence_number);
@@ -2914,7 +2976,7 @@ namespace SoftSled.Components.RTSP {
 
                                 // Check if the Codec Used (EncodingName) is one we support
                                 string[] valid_video_codecs = { "H264", "H265", "VND.MS.WM-MPV", "X-WMF-PF" };
-                                string[] valid_audio_codecs = { "PCMA", "PCMU", "AMR", "MPA", "MPEG4-GENERIC", "VND.MS.WM-MPA", "VND.MS.WM-AC3", "X-WMF-PF", "WMA" /* for aac */}; // Note some are "mpeg4-generic" lower case
+                                string[] valid_audio_codecs = { "PCMA", "PCMU", "AMR", "MPA", "MPEG4-GENERIC", "VND.MS.WM-MPA", "VND.MS.WM-AC3", "X-WMF-PF", "L16", "WMA" /* for aac */}; // Note some are "mpeg4-generic" lower case
 
                                 int rtpClockHz = 90000;
                                 if (!string.IsNullOrEmpty(rtpmap.ClockRate)
@@ -3237,6 +3299,9 @@ namespace SoftSled.Components.RTSP {
                     if (message.Headers.TryGetValue("RTP-Info", out string viaIndex)) rtpInfoHeader = viaIndex;
                     else if (message.Headers.TryGetValue("Rtp-Info", out string lower)) rtpInfoHeader = lower;
                     if (!string.IsNullOrEmpty(rtpInfoHeader)) {
+                        // Before the RTP-Info: that is what lets the new position's data in.
+                        System.Threading.Interlocked.Exchange(ref _playNptMs,
+                            message.Headers.TryGetValue("Range", out string range) ? NptStartMs(range) : 0L);
                         // ParseRtpInfoAndAnchorMuxer now caches if _psMuxer
                         // is null and replays when the muxer is created
                         // via TrySetupMpegPsPipeline.

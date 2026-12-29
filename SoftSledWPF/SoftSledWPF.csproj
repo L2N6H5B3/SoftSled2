@@ -223,6 +223,7 @@
     <Compile Include="Components\AudioVisual\Utilities\FfmpegRuntime.cs" />
     <Compile Include="Components\AudioVisual\AudioOutput.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\AudioLeadInFilter.cs" />
+    <Compile Include="Components\AudioVisual\L16Depacketizer.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\AvSyncPolicy.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\ExternalAudioFormat.cs" />
     <Compile Include="Components\AudioVisual\ExternalSync\LibAvAudioDecoder.cs" />

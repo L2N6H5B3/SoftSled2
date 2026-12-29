@@ -318,6 +318,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                             break;
                     }
                     break;
+                case "L16":
+                    codecId = AVCodecID.AV_CODEC_ID_PCM_S16BE;
+                    break;
                 default:
                     _log?.LogError($"[ext-sync] unsupported wire codec '{fmt.WireCodec}' — " +
                                    $"audio will not play.");
@@ -325,7 +328,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             }
             try {
                 int hintRate = 0, hintChannels = 0;
-                bool isPcm = wc == "X-WMF-PF";
+                bool isPcm = wc == "X-WMF-PF" || wc == "L16";
                 bool isWma = wc == "WMA";
                 if (isPcm) {
                     hintRate = fmt.SampleRateHint > 0 ? fmt.SampleRateHint : 48000;
@@ -787,7 +790,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                     try { VideoInputChanged?.Invoke(w, h, arW, arH, fpsN, fpsD); }
                     catch (Exception ex) { _log?.LogError($"[ext-sync] VideoInputChanged threw: {ex.Message}"); }
                 };
-                d.OnFrame += (ptr, stride, w, h, ptsMs, colorspace, range) => {
+                d.OnFrame += (ptr, stride, w, h, ptsMs, colorspace, range, driftMs) => {
                     if (ReferenceEquals(_retiredVideoDecoder, d)) return;
                     // Capture the VIDEO sync origin from the first DECODED frame,
                     // NOT the first ARRIVED MAU (that was done in OnVideoMau). The
@@ -815,16 +818,16 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                         }
                     }
                     // CONTENT mode: submit the frame's CONTENT time (wire pts +
-                    // measured drift), baked in HERE per-frame. Doing it at emit
-                    // time — not at release — makes each frame immune to the resume
-                    // Send-Time step AND to a mixed pre/post-pause queue (a single
-                    // release-time drift would mis-value one side of the pause).
+                    // the drift measured when its data ARRIVED), baked in per-frame.
+                    // The current drift is wrong here: after a pause it already
+                    // belongs to the new data, while seconds of older video are
+                    // still being decoded. That dated them early by the length of
+                    // the pause, so they were dropped and the picture froze.
                     // OFFSET mode submits the raw wire pts, as before.
                     long tsForPacer = ptsMs;
                     if (_useContentRelease) {
-                        long dr = _vidContentDiag.CurrentDriftMs;
-                        if (dr == long.MinValue) return;   // drift not measured yet (startup) — drop this frame
-                        tsForPacer = ptsMs + dr;
+                        if (driftMs == long.MinValue) return;   // drift not measured yet (startup) — drop this frame
+                        tsForPacer = ptsMs + driftMs;
                     }
                     _pacer?.Submit(ptr, stride, w, h, tsForPacer, colorspace, range);
                 };
@@ -861,6 +864,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             }
             _vidContentDiag.Sample(contentMs, (long)rtpTs * 1000L / _videoClockHz);
             if (gated) return;
+            long driftMs = _vidContentDiag.CurrentDriftMs;   // this data's own: just sampled
             // Cancel any accumulated pause/resume Send-Time jump (see
             // _resumePtsShiftMs) at the source. The decoder derives PTS from the
             // raw rtpTs, so we shift rtpTs itself — converting the ms shift into
@@ -898,7 +902,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 long ms = (long)rtpTs * 1000L / _videoClockHz;
                 _log?.LogDebug($"[ext-sync-diag] video MAU #{n} rtpTs={rtpTs} ({ms}ms) len={data?.Length ?? 0}");
             }
-            _videoDecoder?.SubmitPacket(data, rtpTs);
+            _videoDecoder?.SubmitPacket(data, rtpTs, driftMs);
         }
         private int _videoMauDiagCount;
 
