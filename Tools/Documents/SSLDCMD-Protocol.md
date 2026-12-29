@@ -66,7 +66,7 @@ and logged.
 |--------------|------------------------------|---------------|
 | `hello`      | `protocol=1`, `app=<name>`   | `protocol`, `product=SoftSled`, `version`, `arch` (x64/x86), `commands` (csv), `actions` (csv), `settings` (csv), `events` (csv) |
 | `apps`       | —                            | `count`, then per app i: `app.<i>.id`, `app.<i>.name`, `app.<i>.fav` (true/false: show on Start menu), `app.<i>.tile` (tile content hash); `running` (id or empty) |
-| `tile`       | `id` (app id or `_all` = the All-apps tile), `variant` (`focus`/`inactive`), `offset` | `hash`, `total` (PNG bytes), `offset`, `data` (base64, ≤12 KiB raw per chunk — frames over ~32 KiB were observed to be silently lost on the way to a Win7 host, so keep every frame well under that). Repeat with offset += chunk until offset == total. 640×360 PNG; inactive = dimmed greyscale |
+| `tile`       | `id` (app id or `_all` = the All-apps tile), `variant` (`focus`/`inactive`), `offset` | `hash`, `total` (PNG bytes), `offset`, `data` (base64, about 1 KiB raw per piece, so that each reply fits one 1600-byte channel packet: a Win7 host silently loses part of longer replies that arrive quickly). Repeat with offset += chunk until offset == total. 640×360 PNG; inactive = dimmed greyscale |
 | `get`        | `keys=<csv>` (omit = all readable) | one `key=value` per key |
 | `set`        | one or more `key=value`      | the resulting value of each key + `<key>.applied=now\|nextmedia\|reconnect` |
 | `action`     | `name=<action>` + args       | action-specific |
@@ -186,7 +186,7 @@ Subscriptions are per channel lifetime; reset on disconnect.
   getter, setter}` so `hello`/`get`/validation all come from one place.
 * Logging: `[ssldcmd]` lines behind a new `LogSsldCmdChannel` toggle (default
   off), like the other per-channel toggles; errors always logged.
-* Rate limit: >200 requests/s → `error 7` (protects against a runaway add-in).
+* Rate limit: >2000 requests/s → `error 7` (protects against a runaway add-in).
 * Optional kill switch: config `EnableHostCommands` (default on) — when off,
   don't register the channel at all, so the add-in sees "not SoftSled".
 

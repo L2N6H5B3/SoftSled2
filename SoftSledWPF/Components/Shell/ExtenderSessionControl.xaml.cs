@@ -1390,39 +1390,9 @@ namespace SoftSledWPF.Components.Shell {
                 }
                 return resp.Add("running", ShellHost?.AppLauncher?.RunningAppId ?? "");
             });
-            // `tile id=<id> variant=focus|inactive [offset=N]` -> one chunk of
-            // the 16:9 PNG as base64 (`data`), plus `total` bytes, `offset`,
-            // `hash`. Chunked because a frame is capped at 64 KiB; the caller
-            // repeats with offset += decoded length until offset == total.
-            h.RegisterCommand("tile", req => {
-                string id = req.Get("id");
-                bool allTile = id == SoftSled.Components.Apps.AppTileRenderer.AllAppsId;   // the "All apps" tile
-                var app = allTile ? null : SoftSled.Components.Apps.AppLauncher.Find(id);
-                if (app == null && !allTile)
-                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, $"no application with id '{id}'").Add("key", "id");
-                string variant = (req.Get("variant") ?? "focus").ToLowerInvariant();
-                if (variant != "focus" && variant != "inactive")
-                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "variant must be focus or inactive").Add("key", "variant");
-                int.TryParse(req.Get("offset") ?? "0", out int offset);
-                byte[] png = allTile
-                    ? SoftSled.Components.Apps.AppTileRenderer.GetAllAppsPng(variant == "focus")
-                    : SoftSled.Components.Apps.AppTileRenderer.GetPng(app, variant == "focus");
-                if (offset < 0 || offset > png.Length)
-                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, "offset out of range").Add("key", "offset");
-                // 12 KiB raw = ~16 KiB per frame. Large SSLDCMD frames are silently
-                // lost on the way to the host (Win7 HTPC, 2026-11-16: a 23 KiB tile
-                // = ~31 KiB frame arrived; 36 KiB chunks = ~49 KiB frames never did,
-                // so every sync stalled on the first tile over 36 KiB). Keep frames
-                // well under 32 KiB.
-                const int Chunk = 12 * 1024;
-                int n = Math.Min(Chunk, png.Length - offset);
-                return SsldMessage.Ok(req.RequestId)
-                    .Add("hash", allTile ? SoftSled.Components.Apps.AppTileRenderer.AllAppsHash
-                                         : SoftSled.Components.Apps.AppTileRenderer.GetHash(app))
-                    .Add("total", png.Length.ToString())
-                    .Add("offset", offset.ToString())
-                    .Add("data", Convert.ToBase64String(png, offset, n));
-            });
+            // `tile id=<id> variant=focus|inactive [offset=N]` -> one piece of the
+            // 16:9 PNG; the caller repeats with a larger offset until it has it all.
+            h.RegisterCommand("tile", SoftSled.Components.Apps.AppTileRenderer.AnswerTile);
             h.RegisterAction("app.launch", req => {
                 string id = req.Get("id");
                 if (string.IsNullOrWhiteSpace(id))

@@ -38,7 +38,7 @@ namespace SoftSled.Components.VirtualChannel {
 
         public const string ChannelName = SsldProtocol.ChannelName;
         public const int ProtocolVersion = 1;
-        private const int MaxRequestsPerSecond = 200;   // tile sync pulls many small chunks back-to-back
+        private const int MaxRequestsPerSecond = 2000;   // a tile is fetched in hundreds of small pieces, back-to-back
 
         public event EventHandler<VirtualChannelSendArgs> VirtualChannelSend;
 
@@ -217,7 +217,10 @@ namespace SoftSled.Components.VirtualChannel {
         }
 
         private void Send(SsldMessage msg) {
-            _log?.LogInfo($"[ssldcmd] -> {msg}");
+            if (_log != null) {
+                string t = msg.ToString();
+                _log.LogInfo("[ssldcmd] -> " + (t.Length > 400 ? t.Substring(0, 400) + "…" : t));
+            }
             byte[] bytes;
             try {
                 bytes = SsldProtocol.Encode(msg);

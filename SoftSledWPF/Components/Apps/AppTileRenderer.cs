@@ -1,4 +1,5 @@
 using SoftSled.Components.Configuration;
+using SoftSled.Components.VirtualChannel;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -120,6 +121,46 @@ namespace SoftSled.Components.Apps {
             e = new Entry { Hash = hash, Focus = Png(colour), Inactive = Png(RenderInactive(colour)) };
             _cache[app.Id ?? ""] = e;
             return e;
+        }
+
+        // ---- sending to the add-in ---------------------------------------------
+
+        /// <summary>PNG bytes per reply. Each reply must fit one 1600-byte channel
+        /// packet (this is about 1.5 KB once encoded): Media Center's PC silently
+        /// drops part of a longer one when it arrives quickly (16 KiB replies: lost on
+        /// the 2nd through the relay, on the 9th without), and the add-in gives up.</summary>
+        private const int TilePiece = 1050;
+
+        // The picture being sent. A picture takes hundreds of requests, so only the
+        // first one reads the settings and checks the files.
+        private static string _sendId, _sendVariant, _sendHash;
+        private static byte[] _sendPng;
+
+        /// <summary>Answer an SSLDCMD <c>tile</c> request with one piece of the PNG.</summary>
+        public static SsldMessage AnswerTile(SsldMessage req) {
+            string id = req.Get("id");
+            string variant = (req.Get("variant") ?? "focus").ToLowerInvariant();
+            if (variant != "focus" && variant != "inactive")
+                return SsldMessage.Error(req.RequestId, SsldError.BadValue, "variant must be focus or inactive").Add("key", "variant");
+            int.TryParse(req.Get("offset") ?? "0", out int offset);
+
+            if (offset == 0 || _sendPng == null || id != _sendId || variant != _sendVariant) {
+                bool allTile = id == AllAppsId;
+                var app = allTile ? null : AppLauncher.Find(id);
+                if (app == null && !allTile)
+                    return SsldMessage.Error(req.RequestId, SsldError.BadValue, $"no application with id '{id}'").Add("key", "id");
+                _sendPng = allTile ? GetAllAppsPng(variant == "focus") : GetPng(app, variant == "focus");
+                _sendHash = allTile ? AllAppsHash : GetHash(app);
+                _sendId = id;
+                _sendVariant = variant;
+            }
+            if (offset < 0 || offset > _sendPng.Length)
+                return SsldMessage.Error(req.RequestId, SsldError.BadValue, "offset out of range").Add("key", "offset");
+            return SsldMessage.Ok(req.RequestId)
+                .Add("hash", _sendHash)
+                .Add("total", _sendPng.Length.ToString())
+                .Add("offset", offset.ToString())
+                .Add("data", Convert.ToBase64String(_sendPng, offset, Math.Min(TilePiece, _sendPng.Length - offset)));
         }
 
         // ---- rendering ---------------------------------------------------------
