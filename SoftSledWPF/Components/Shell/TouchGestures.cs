@@ -32,7 +32,7 @@ namespace SoftSledWPF.Components.Shell {
             void GestureLongPress(Point pt, bool video);
 
             /// <summary>A drag began: false if the list there doesn't scroll by touch.</summary>
-            bool GesturePanStart(Point pt, bool sideways);
+            bool GesturePanStart(Point pt, bool sideways, bool seekOnly);
             void GesturePanMove(Point pt);
             /// <summary>Speeds in units a second, 0 if the finger was still.</summary>
             void GesturePanEnd(double speedX, double speedY);
@@ -243,7 +243,7 @@ namespace SoftSledWPF.Components.Shell {
                 _tapped = false;
                 var t = pt - _down;
                 _axis = Math.Abs(t.X) > Math.Abs(t.Y) ? 1 : 2;
-                if (!_video && _host.GesturePanStart(_down, _axis == 1)) {
+                if (_host.GesturePanStart(_down, _axis == 1, seekOnly: _video)) {
                     _panning = _panUnsure = true;
                     _panFrom = Now;
                     _panAnswer.Interval = TimeSpan.FromMilliseconds(_host.GesturePanIsStrip ? StripAnswerMs : PanAnswerMs);

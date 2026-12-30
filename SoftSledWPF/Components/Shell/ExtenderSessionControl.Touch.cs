@@ -93,7 +93,8 @@ namespace SoftSledWPF.Components.Shell {
 
         // Real scrolling is only possible with Remote Rendering, where the list under
         // the finger is known.
-        bool TouchGestures.IHost.GesturePanStart(Point pt, bool sideways) => RemoteUi && _splashController.PanStart(ToSplash(pt), sideways);
+        bool TouchGestures.IHost.GesturePanStart(Point pt, bool sideways, bool seekOnly) =>
+            RemoteUi && _splashController.PanStart(ToSplash(pt), sideways, seekOnly);
         void TouchGestures.IHost.GesturePanMove(Point pt) { if (RemoteUi) _splashController.PanMove(ToSplash(pt)); }
         void TouchGestures.IHost.GesturePanEnd(double speedX, double speedY) => _splashController?.PanEnd(speedX, speedY);
         bool TouchGestures.IHost.GesturePanIsStrip => _splashController?.PanIsStrip == true;

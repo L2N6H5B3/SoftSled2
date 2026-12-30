@@ -23,6 +23,9 @@ namespace SoftSled.Components.Splash {
         private uint _pointerOver;
         private int  _pointerX = int.MinValue, _pointerY;
         private bool _pointerLogged;
+        private bool _pointerSeeking;       // the mouse is dragging the video progress bar
+        private int  _pointerSeekAt;
+        private const int PointerSeekMs = 30;
 
         /// <summary>Where an add-in (a process of its own) takes its input.</summary>
         private sealed class PointerRouter {
@@ -77,6 +80,14 @@ namespace SoftSled.Components.Splash {
                   && Math.Abs(pt.Y - _pointerRest.Y) <= PointerTolerance)) {
                 _pointerRest = pt;
                 PointerActive();
+            }
+            if (_pointerSeeking) {
+                // Not as a mouse move as well: that would end the drag.
+                int now = Environment.TickCount;
+                if (unchecked(now - _pointerSeekAt) < PointerSeekMs) return;
+                _pointerSeekAt = now;
+                PanMove(pt);
+                return;
             }
             SendPointer(SplashPointerMessage.Move, pt, 0, 0);
         }
@@ -164,6 +175,16 @@ namespace SoftSled.Components.Splash {
                     break;
                 default: return;
             }
+            // The video progress bar takes a mouse press as a finger (see IsSeekBar).
+            if (_pointerSeeking) {
+                if (button == SplashPointerMessage.ButtonLeft && !down) PointerSeekEnd(pt);
+                return;
+            }
+            if (down && button == SplashPointerMessage.ButtonLeft && _pointerHeld == 0 && PanStart(pt, true, seekOnly: true)) {
+                _pointerSeeking = true;
+                _pointerSeekAt = Environment.TickCount;
+                return;
+            }
             // A release only counts if we sent the press.
             if (!down && (_pointerHeld & button) == 0) return;
             if (down) {
@@ -176,8 +197,16 @@ namespace SoftSled.Components.Splash {
             if (_pointerHeld == 0) _pointerCapture = 0;
         }
 
+        private void PointerSeekEnd(Point pt) {
+            _pointerSeeking = false;
+            PanMove(pt);
+            PanEnd(0, 0);
+        }
+
         /// <summary>The pointer left the picture: let go of any button, then drop the hover.</summary>
         public void PointerLeave() {
+            // Let go far from the bar, which WMC takes as never mind.
+            if (_pointerSeeking) PointerSeekEnd(new Point(-10000, -10000));
             if (CanSendPointer && _pointerX != int.MinValue) {
                 // Released over nothing, so it isn't taken as a click.
                 var away = new Point(-1, -1);
@@ -191,6 +220,7 @@ namespace SoftSled.Components.Splash {
 
         private void ResetPointer() {
             _pointerHeld = _pointerCapture = _pointerOver = 0;
+            _pointerSeeking = false;
             _pointerX = int.MinValue;
         }
 
