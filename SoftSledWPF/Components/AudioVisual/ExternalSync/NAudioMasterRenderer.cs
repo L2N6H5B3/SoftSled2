@@ -470,6 +470,17 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             if (len > 0) FeedPcmInternal(pcm, pcmOffset, len);
         }
 
+        /// <summary>Carry the clock on past the last sound, so pictures that
+        /// follow it still get shown.</summary>
+        public void WriteSilence(int ms) {
+            if (_disposed || ms <= 0) return;
+            long bytes = ms * (long)_format.AverageBytesPerSecond / 1000L;
+            bytes -= bytes % _format.BlockAlign;
+            lock (_gate) { _authoredBytes += bytes; }
+            for (long rem = bytes; rem > 0; rem -= ZeroChunk.Length)
+                FeedPcmInternal(ZeroChunk, 0, (int)Math.Min(rem, ZeroChunk.Length));
+        }
+
         /// <summary>
         /// Internal feed path used by both <see cref="WritePcm"/>
         /// (after hold released) and <see cref="ReleaseHold"/>

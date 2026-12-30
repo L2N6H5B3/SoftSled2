@@ -266,6 +266,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                           $"queueDepth={_queue.Count} window={elapsed}ms");
         }
 
+        /// <summary>Packets waiting to be decoded.</summary>
+        public int QueuedPackets { get { try { return _disposed ? 0 : _queue.Count; } catch { return 0; } } }
+
         public void Complete() {
             try { _queue.CompleteAdding(); } catch { }
         }

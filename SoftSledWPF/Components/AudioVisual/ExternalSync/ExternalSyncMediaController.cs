@@ -523,6 +523,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
 
         private void ExpectNewData() {
             _awaitingData = true;
+            CancelPendingEnd();
             _endOfStream = false;
         }
 
@@ -864,6 +865,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             }
             _vidContentDiag.Sample(contentMs, (long)rtpTs * 1000L / _videoClockHz);
             if (gated) return;
+            if (Math.Abs(_lastRequestedRate - 1.0) >= 0.0001) NoteTrickPicture((long)rtpTs * 1000L / _videoClockHz);
             long driftMs = _vidContentDiag.CurrentDriftMs;   // this data's own: just sampled
             // Cancel any accumulated pause/resume Send-Time jump (see
             // _resumePtsShiftMs) at the source. The decoder derives PTS from the
@@ -1287,8 +1289,16 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                 _renderer?.Play();
             }
 
-            if (resuming) {
+            if (resuming && _pausedAfterEnd && _endPending) {
+                // The server had already sent everything: nothing to ask it for.
                 _paused = false;
+                _pausedAfterEnd = false;
+                Interlocked.Exchange(ref _pauseStartMs, -1L);
+                ResetMasterSmoothing();
+                _log?.LogInfo("[ext-sync] resume from pause — server already finished, playing out the rest");
+            } else if (resuming) {
+                _paused = false;
+                _pausedAfterEnd = false;
                 // Resume EXACTLY like the reference Xbox extender: a bare PLAY
                 // with NO Range (and "Scale: 1.000", which RTSPClient now always
                 // sends). WMPNss resumes at the pause point and CONTINUES the same
@@ -1341,6 +1351,12 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             _decoder?.Pause();
             _renderer?.Pause();  // master clock stalls → video holds on its last frame
 
+            if (_endPending) {
+                _pausedAfterEnd = true;
+                _log?.LogInfo("[ext-sync] pause — server already finished, local pipeline frozen");
+                return Task.CompletedTask;
+            }
+
             // THEN PAUSE the RTSP server so it stops sending RTP — otherwise it
             // keeps streaming into a now-frozen (non-draining) buffer, which
             // overflows on a long pause, the honest BFR W3 goes full, and the
@@ -1380,7 +1396,9 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
                     // just after our PLAY, pausing the server once more and
                     // leaving silence. The earlier PAUSE already armed
                     // RTSPClient's resume flag, so the PLAY below still goes out.
-                    if (!_paused) _rtsp?.Pause();
+                    // After the end of the stream the server wasn't told of the pause.
+                    if (!_paused || _pausedAfterEnd) _rtsp?.Pause();
+                    _pausedAfterEnd = false;
                     // Freeze the audio device clock too, so ReBaselineSync's
                     // ClearBuffer captures a CLEAN segment-start (the frozen
                     // playhead). Without this the still-playing device outputs
@@ -1602,6 +1620,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             // stalls. Switch the pacer to free-run so the (fast-PTS) video keeps
             // updating; return to audio-slaved at 1x.
             _pacer?.SetFreeRun(!normal);
+            TrickRateChanged(prevRate, rate);
             ExpectNewData();
             if (!normal) {
                 // Entering trick play: WMC stops sending audio, but our decode
@@ -1674,15 +1693,179 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         public event Action<PtsErrorInfo> PtsError;
         public event Action<SkewInfo> UnrecoverableSkew;
 
-        private void OnRtspDisconnected(Exception ex) { try { RtspDisconnected?.Invoke(ex); } catch { } }
+        private void OnRtspDisconnected(Exception ex) {
+            if (_endPending) {
+                // Everything has been sent, so losing the connection now costs
+                // nothing. Reporting it would cut off what is left to play.
+                _log?.LogInfo($"[ext-sync] server gone after the end of the stream ({ex?.Message}) — playing out the rest");
+                return;
+            }
+            try { RtspDisconnected?.Invoke(ex); } catch { }
+        }
         private void OnRtspPtsError(PtsErrorInfo info) { try { PtsError?.Invoke(info); } catch { } }
         private void OnRtspUnrecoverableSkew(SkewInfo info) { try { UnrecoverableSkew?.Invoke(info); } catch { } }
-        // Server pushed an RTSP ANNOUNCE end-of-stream event (DLNA 2000).
-        // Surface it as MediaEnded; the AVCTRL handler maps that to the
-        // MS-DMCT END_OF_MEDIA event so WMC tears down / advances.
+        // ----- End of the recording -----
+        // The server's end-of-stream event means everything has been SENT, and it
+        // sends several seconds ahead. WMC stops playback as soon as it gets
+        // END_OF_MEDIA, so MediaEnded waits until what we hold has been played
+        // (it used to go out at once, cutting ~3s off a 9s clip).
+        private const int EndPollMs = 50;
+        private const int EndDryMs = 300;        // the sound card's last ~100ms + margin
+        private const int EndIdleMs = 500;       // last packets (UDP) can trail the event (TCP)
+        private const int EndStallMs = 5000;     // nothing moving: give up and report the end
+        private const int EndMaxVideoTailMs = 10000;
+        private readonly object _endGate = new object();
+        private System.Threading.Timer _endTimer;
+        private volatile bool _endPending;
+        private bool _pausedAfterEnd;            // paused without telling the (finished) server
+        private bool _endTailAdded;
+        private bool _endDrained;
+        private bool _endInTrickPlay;
+        private long _endTrickLeadMs;
+        private int _endEventTick, _endMovedTick, _endDrySinceTick;
+        private bool _endDry;
+        private long _endLastState;
+
+        // FF/RW pictures are shown as they arrive, and the server sends them ~8%
+        // faster than their timestamps say. At 100x that puts them minutes of the
+        // show ahead of WMC's own position by the end, so ending on arrival cut
+        // the fast-forward short. This measures how far ahead they are.
+        private const int TrickJumpMs = 1500;
+        private const int TrickMaxLeadMs = 15000;
+        private readonly object _trickGate = new object();
+        private long _trickLastPtsMs = -1, _trickAdvanceMs;
+        private readonly System.Diagnostics.Stopwatch _trickWall = new System.Diagnostics.Stopwatch();
+
+        // WMC starts its own FF clock a little after the first pictures come.
+        private const int TrickEndMarginMs = 300;
+        private long _trickCarryMs;   // lead from slower speeds, in ms of the show
+
+        private void TrickRateChanged(double from, double to) {
+            lock (_trickGate) {
+                bool sameWay = Math.Abs(from - 1.0) >= 0.0001 && Math.Abs(to - 1.0) >= 0.0001 && from * to > 0;
+                _trickCarryMs = sameWay ? _trickCarryMs + (long)(OwnTrickLeadMs() * Math.Abs(from)) : 0;
+                _trickLastPtsMs = -1;
+                _trickAdvanceMs = 0;
+            }
+        }
+
+        private long OwnTrickLeadMs() =>
+            _trickLastPtsMs < 0 ? 0 : Math.Max(0, _trickAdvanceMs - _trickWall.ElapsedMilliseconds);
+
+        private void NoteTrickPicture(long ptsMs) {
+            lock (_trickGate) {
+                long step = ptsMs - _trickLastPtsMs;
+                if (_trickLastPtsMs < 0 || step < -TrickJumpMs || step > TrickJumpMs) {
+                    // First picture at this speed (or a leftover from the last one).
+                    _trickAdvanceMs = 0;
+                    _trickWall.Restart();
+                } else _trickAdvanceMs += step;
+                _trickLastPtsMs = ptsMs;
+            }
+        }
+
+        private long TrickLeadMs() {
+            lock (_trickGate) {
+                long carried = (long)(_trickCarryMs / Math.Max(1.0, Math.Abs(_lastRequestedRate)));
+                return Math.Min(TrickMaxLeadMs, OwnTrickLeadMs() + carried + TrickEndMarginMs);
+            }
+        }
+
         private void OnRtspEndOfStream() {
-            _endOfStream = true;
-            _log?.LogInfo("[ext-sync] RTSP EndOfStream → MediaEnded");
+            lock (_endGate) {
+                if (_endOfStream) return;        // already being handled
+                _endOfStream = true;
+                _endInTrickPlay = Math.Abs(_lastRequestedRate - 1.0) >= 0.0001;
+                _endTrickLeadMs = _endInTrickPlay ? TrickLeadMs() : 0;
+                _endPending = true;
+                _endTailAdded = false;
+                _endDrained = false;
+                _endDry = false;
+                _endLastState = -1;
+                _endEventTick = _endMovedTick = Environment.TickCount;
+                _endTimer?.Dispose();
+                _endTimer = new System.Threading.Timer(
+                    _ => { try { CheckForEnd(); } catch (Exception ex) { _log?.LogError($"[ext-sync] end check failed: {ex.Message}"); } },
+                    null, EndPollMs, EndPollMs);
+            }
+            if (_endInTrickPlay)
+                _log?.LogInfo($"[ext-sync] server has sent everything at {_lastRequestedRate}x — pictures are {_endTrickLeadMs}ms ahead of time");
+            else
+                _log?.LogInfo($"[ext-sync] server has sent everything — still to play: sound {_renderer?.BufferedMs ?? 0}ms " +
+                              $"+ {_decoder?.QueuedPackets ?? 0} packets, picture {_pacer?.BufferedMs ?? 0}ms " +
+                              $"+ {_videoDecoder?.InputQueuedMs ?? 0}ms");
+        }
+
+        private void CancelPendingEnd() {
+            lock (_endGate) {
+                if (_endPending) _log?.LogInfo("[ext-sync] end of stream no longer applies (skip, speed change or stop)");
+                _endPending = false;
+                _endTimer?.Dispose();
+                _endTimer = null;
+            }
+        }
+
+        private void CheckForEnd() {
+            if (!System.Threading.Monitor.TryEnter(_endGate)) return;   // previous check still running
+            string why;
+            try {
+                if (!_endPending) return;
+                int now = Environment.TickCount;
+                if (_paused || !_playRequested) { _endMovedTick = now; _endDry = false; return; }
+
+                var r = _renderer;
+                int soundMs = r?.BufferedMs ?? 0;
+                int soundPackets = _decoder?.QueuedPackets ?? 0;
+                int frames = _pacer?.QueuedFrames ?? 0;
+                int undecodedMs = _videoDecoder?.InputQueuedMs ?? 0;
+
+                long state = unchecked((((r?.GetMediaTimeMs() ?? 0) * 31 + soundMs) * 31 + soundPackets) * 31
+                                       + frames * 1009L + undecodedMs);
+                if (state != _endLastState) { _endLastState = state; _endMovedTick = now; }
+
+                bool settled = unchecked(now - _endEventTick) >= EndIdleMs
+                            && unchecked(now - _lastPacketTick) >= EndIdleMs;
+                if (settled && !_endDrained) {
+                    _endDrained = true;
+                    _videoDecoder?.Drain();
+                    return;
+                }
+                if (_endInTrickPlay) {
+                    if (!_endDrained || unchecked(now - _endEventTick) < _endTrickLeadMs) return;
+                    why = "fast-forward/rewind reached the end";
+                    goto ended;
+                }
+                // Too short to fill the start-up cushion: play what there is.
+                if (settled && soundPackets == 0 && r != null && r.IsHeld) r.ReleaseHold(0);
+
+                bool pictureLeft = frames > 0 || undecodedMs > 0;
+                if (settled && soundPackets == 0 && soundMs < 200 && pictureLeft && r != null && !_endTailAdded) {
+                    // The picture follows the sound, so pictures after the last
+                    // sound would never be shown. Carry the clock on in silence.
+                    _endTailAdded = true;
+                    int tail = Math.Min(EndMaxVideoTailMs, (_pacer?.BufferedMs ?? 0) + undecodedMs + 100);
+                    r.WriteSilence(tail);
+                    _log?.LogInfo($"[ext-sync] sound finished first — {tail}ms of silence for the remaining picture");
+                    return;
+                }
+
+                bool dry = settled && soundMs == 0 && soundPackets == 0
+                           && (!pictureLeft || _endTailAdded || r == null);
+                if (!dry) _endDry = false;
+                else if (!_endDry) { _endDry = true; _endDrySinceTick = now; }
+
+                if (_endDry && unchecked(now - _endDrySinceTick) >= EndDryMs) why = "everything played";
+                else if (unchecked(now - _endMovedTick) >= EndStallMs)
+                    why = $"playback stuck with sound {soundMs}ms + {soundPackets} packets, picture {frames} frames + {undecodedMs}ms";
+                else return;
+
+            ended:
+                _endPending = false;
+                _endTimer?.Dispose();
+                _endTimer = null;
+                why += $", {unchecked(now - _endEventTick)}ms after the server finished";
+            } finally { System.Threading.Monitor.Exit(_endGate); }
+            _log?.LogInfo($"[ext-sync] {why} → MediaEnded");
             try { MediaEnded?.Invoke(); } catch { }
         }
 
@@ -1703,6 +1886,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
         /// call repeatedly / from any thread.
         /// </summary>
         public void HaltPlaybackNow() {
+            CancelPendingEnd();
             try { _renderer?.Stop(); } catch { }
             try { _renderer?.ClearBuffer(CurrentEpoch); } catch { }
             lock (_videoGate) { try { _pacer?.SetPaused(true); } catch { } }
@@ -1764,6 +1948,7 @@ namespace SoftSled.Components.AudioVisual.ExternalSync {
             ForgetLastContent();
             _retiredVideoDecoder = null;
             _awaitingData = false; _blackShown = false; _endOfStream = false;
+            _pausedAfterEnd = false;
             // New media = a brand-new content timeline (both clocks restart), so
             // tell the survey it's expected. Without this the media change scored
             // a false DRIFT STEP, inflating the very metric we're using to judge

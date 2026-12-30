@@ -238,6 +238,9 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             }
         }
 
+        /// <summary>Decoded frames waiting to be shown.</summary>
+        public int QueuedFrames { get { lock (_gate) { return _queue.Count; } } }
+
         /// <summary>How much decoded video to hold; the decoder waits beyond this
         /// and the rest stays compressed in its input queue. Decoded 1080p is
         /// ~3 MB a frame, so holding the whole buffer decoded cost ~580 MB at

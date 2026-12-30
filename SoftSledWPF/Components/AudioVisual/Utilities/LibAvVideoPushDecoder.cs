@@ -287,6 +287,15 @@ namespace SoftSled.Components.AudioVisual.Utilities {
             Interlocked.Exchange(ref _flushRequested, 1);
         }
 
+        /// <summary>No more is coming: hand over the last pictures, which the
+        /// codec otherwise keeps back waiting for later ones. Decoding can go on
+        /// afterwards (e.g. a skip back) from the next full picture.</summary>
+        public void Drain() {
+            if (_disposed) return;
+            lock (_joinLock) { if (_partial != null) SendPartial(); }
+            _queue.TryAdd(new QueuedPacket());   // no data = drain
+        }
+
         private void WorkerLoop() {
             AVPacket* pkt = ffmpeg.av_packet_alloc();
             AVFrame* frame = ffmpeg.av_frame_alloc();
@@ -319,6 +328,12 @@ namespace SoftSled.Components.AudioVisual.Utilities {
                     // avcodec_flush_buffers is not thread-safe).
                     if (Interlocked.Exchange(ref _flushRequested, 0) == 1) {
                         ffmpeg.avcodec_flush_buffers(_ctx);
+                    }
+                    if (qp.Data == null) {
+                        ffmpeg.avcodec_send_packet(_ctx, null);
+                        DrainFrames(frame);
+                        ffmpeg.avcodec_flush_buffers(_ctx);   // leaves drain mode
+                        continue;
                     }
                     SendPacket(pkt, qp);
                     DrainFrames(frame);
