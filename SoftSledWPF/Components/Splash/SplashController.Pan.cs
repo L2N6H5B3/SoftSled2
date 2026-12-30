@@ -50,7 +50,7 @@ namespace SoftSled.Components.Splash {
             _panRouter = PointerRouterFor(_panItem);
             _panSideways = sideways;
             _panFinger = true;
-            _panMoved = false;
+            _panMoved = seek;       // the bar always follows: no arrows instead
             _panSequence++;
             _panX = (int)Math.Round(at.X);
             _panY = (int)Math.Round(at.Y);
@@ -129,7 +129,7 @@ namespace SoftSled.Components.Splash {
         }
 
         /// <summary>Whether what was dragged has moved since <see cref="PanStart"/>.</summary>
-        public bool PanMoved => _panMoved || _panSeek;
+        public bool PanMoved => _panMoved;
 
         /// <summary>It didn't: don't try it again for this item and direction.</summary>
         public void PanNothing() {
