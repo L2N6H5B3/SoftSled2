@@ -637,6 +637,9 @@ namespace SoftSledWPF {
                 var pairing = new PairingPage(_logger);
                 pairing.PairingCompleted += (s, _) => {
                     PopPage(); // remove pairing page
+                    // Test aid: stop after pairing so the host can be inspected before
+                    // the first RDP connection (it may displace the host's own session).
+                    if (Environment.GetEnvironmentVariable("SOFTSLED_PAIR_ONLY") == "1") return;
                     StartExtenderSession(); // re-enter, now paired
                 };
                 pairing.PairingCancelled += (s, _) => PopPage();

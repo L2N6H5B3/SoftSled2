@@ -166,7 +166,9 @@ namespace SoftSled.Components.Extender {
             #region Create Root Device ########################################
 
             device = UPnPDevice.CreateRootDevice(1800, 1.0, "\\XD");
-            device.UniqueDeviceName = certDeviceId.ToLower(); // Unique Device Name causes failure unless lowercase
+            // The root device needs a different UUID from the embedded one. Windows 10/11 names
+            // each device after its UUID, ignoring case, and drops the device if both match.
+            device.UniqueDeviceName = GetRootDeviceId(certDeviceId); // Unique Device Name causes failure unless lowercase
             //device.UniqueDeviceName = "68c4b624-e1a0-42c5-94b8-4f5fa6fec622"; // W7P01
             //device.UniqueDeviceName = "b8501007-688e-4939-b4a2-fd7c649cdaac";
             //device.UniqueDeviceName = "20000000-0000-0000-0200-0022483E33F6".ToLower();
@@ -489,6 +491,14 @@ namespace SoftSled.Components.Extender {
 
 
         #region Utilities ######################################################
+
+        // Derives a stable, lowercase UUID for the root device from the certificate's UUID.
+        private static string GetRootDeviceId(string certDeviceId) {
+            using (var md5 = System.Security.Cryptography.MD5.Create()) {
+                byte[] hash = md5.ComputeHash(Encoding.ASCII.GetBytes("SoftSled root device " + certDeviceId.ToLowerInvariant()));
+                return new Guid(hash).ToString();
+            }
+        }
 
         public string GetPairingCode() {
             if (_OneTimePassword.Length != 4)

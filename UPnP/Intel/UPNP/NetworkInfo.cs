@@ -55,10 +55,7 @@
             this.HostName = Dns.GetHostName();
             IPHostEntry hostByName = Dns.GetHostByName(this.HostName);
             this.AddressTable = new ArrayList(hostByName.AddressList);
-            if (!this.AddressTable.Contains(IPAddress.Loopback))
-            {
-                this.AddressTable.Add(IPAddress.Loopback);
-            }
+            AddLoopbackIfOffline(this.AddressTable);
             if (onNewInterfaceSink != null)
             {
                 this.OnNewInterface += onNewInterfaceSink;
@@ -97,6 +94,18 @@
             return (IPAddress[]) this.AddressTable.ToArray(typeof(IPAddress));
         }
 
+        // Only fall back to loopback when there is no real address. A Media
+        // Center on this same PC otherwise discovers the device on the loopback
+        // adapter, which has no network profile, and Mcx2Prov then abandons
+        // pairing ("Failed to switch public to home profile: 0x80070490").
+        private static void AddLoopbackIfOffline(ArrayList addresses)
+        {
+            if (addresses.Count == 0)
+            {
+                addresses.Add(IPAddress.Loopback);
+            }
+        }
+
         private void PollInterface(LifeTimeMonitor sender, object obj)
         {
             try
@@ -104,10 +113,7 @@
                 ArrayList list = new ArrayList(Dns.GetHostByName(this.HostName).AddressList);
                 ArrayList addressTable = this.AddressTable;
                 this.AddressTable = list;
-                if (!this.AddressTable.Contains(IPAddress.Loopback))
-                {
-                    this.AddressTable.Add(IPAddress.Loopback);
-                }
+                AddLoopbackIfOffline(this.AddressTable);
                 foreach (IPAddress address in list)
                 {
                     if (!addressTable.Contains(address))

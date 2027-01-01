@@ -914,12 +914,17 @@
             xDoc.WriteElementString("major", text[1]);
             xDoc.WriteElementString("minor", text[2]);
             xDoc.WriteEndElement();
-            xDoc.WriteStartElement("actionList");
-            foreach (UPnPAction action in this.Actions)
+            // Leave the list out when there are no actions: Windows rejects an empty one
+            // as an invalid document (UPNP_E_INVALID_DOCUMENT).
+            if (this.Actions.Count > 0)
             {
-                action.GetXML(xDoc);
+                xDoc.WriteStartElement("actionList");
+                foreach (UPnPAction action in this.Actions)
+                {
+                    action.GetXML(xDoc);
+                }
+                xDoc.WriteEndElement();
             }
-            xDoc.WriteEndElement();
             xDoc.WriteStartElement("serviceStateTable");
             while (enumerator.MoveNext())
             {
