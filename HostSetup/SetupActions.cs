@@ -72,7 +72,7 @@ namespace SoftSled.HostSetup {
                     return true;
                 case Mcx2ProvPatcher.PatchState.NotFound:
                     log("    ERROR: the CRL-check patch site was not found in this binary.");
-                    log("    This build of Mcx2Prov.exe isn't recognised (expected Windows 7 x64).");
+                    log("    This build of Mcx2Prov.exe isn't recognised (expected Windows 7, 8.1 or 10).");
                     log("    No changes were made.");
                     return false;
                 case Mcx2ProvPatcher.PatchState.Ambiguous:
@@ -273,7 +273,11 @@ namespace SoftSled.HostSetup {
         // the store, run the body, and Close() explicitly (Close has existed
         // since .NET 2.0); we never call Dispose().
         private static T WithStore<T>(OpenFlags flags, Func<X509Store, T> body) {
-            var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
+            return WithStore(StoreName.Root, flags, body);
+        }
+
+        private static T WithStore<T>(StoreName name, OpenFlags flags, Func<X509Store, T> body) {
+            var store = new X509Store(name, StoreLocation.LocalMachine);
             store.Open(flags);
             try {
                 return body(store);
@@ -284,6 +288,22 @@ namespace SoftSled.HostSetup {
 
         private static void WithStore(OpenFlags flags, Action<X509Store> body) {
             WithStore<bool>(flags, s => { body(s); return false; });
+        }
+
+        /// <summary>Adds a certificate to a Local Machine store (no-op if present).</summary>
+        internal static void AddCertificate(StoreName name, X509Certificate2 cert) {
+            WithStore<bool>(name, OpenFlags.ReadWrite, store => {
+                if (!Contains(store, cert.Thumbprint)) store.Add(cert);
+                return true;
+            });
+        }
+
+        /// <summary>Removes a certificate from a Local Machine store, if present.</summary>
+        internal static void RemoveCertificate(StoreName name, X509Certificate2 cert) {
+            WithStore<bool>(name, OpenFlags.ReadWrite, store => {
+                store.RemoveRange(store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, false));
+                return true;
+            });
         }
 
         private static bool Contains(X509Store store, string thumbprint) {

@@ -1,0 +1,48 @@
+; Gives a paired SoftSled device the Media Center Extender interface.
+; Uses the umpass driver that is part of Windows; adds no driver binary of its own.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class="Media Center Extender"
+ClassGuid={43675D81-502A-4a82-9F84-B75F418C5DEA}
+Provider=%Provider%
+CatalogFile=softsled-mcx.cat
+DriverVer=12/27/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[Manufacturer]
+%Provider%=Devices,NTamd64.10.0
+
+[Devices.NTamd64.10.0]
+%DeviceDesc%=Extender_Install,UMB\MICROSOFT_MCX_0001
+
+[Extender_Install.NT]
+Include=umpass.inf
+Needs=UmPass
+
+[Extender_Install.NT.HW]
+Include=umpass.inf
+Needs=UmPass.HW
+AddReg=Extender_HW_AddReg
+
+[Extender_HW_AddReg]
+HKR,,InterfaceGUIDs,0x10000,"{F55ECF9B-455E-48b8-B7D9-E6D810322582}"
+
+[Extender_Install.NT.CoInstallers]
+Include=umpass.inf
+Needs=UmPass.CoInstallers
+
+[Extender_Install.NT.Interfaces]
+Include=umpass.inf
+Needs=UmPass.Interfaces
+
+[Extender_Install.NT.Services]
+Include=umpass.inf
+Needs=UmPass.Services
+
+[Strings]
+Provider="SoftSled Project"
+DeviceDesc="Media Center Extender (SoftSled)"

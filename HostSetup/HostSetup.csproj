@@ -53,6 +53,7 @@
     <Compile Include="Mcx2ProvPatcher.cs" />
     <Compile Include="RelayActions.cs" />
     <Compile Include="SetupActions.cs" />
+    <Compile Include="Windows11Actions.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
@@ -62,6 +63,11 @@
     <!-- Only the CA cert is embedded. Mcx2Prov.exe is patched in place on
          the host (Mcx2ProvPatcher), so no Microsoft binary is shipped. -->
     <EmbeddedResource Include="Resources\softsled_ca.cer" />
+    <!-- Driver file for pairing on Windows 11, its signed catalog and the
+         certificate that signed it (Windows11Actions). -->
+    <EmbeddedResource Include="Resources\softsled-mcx.inf" />
+    <EmbeddedResource Include="Resources\softsled-mcx.cat" />
+    <EmbeddedResource Include="Resources\softsled_driver_signing.cer" />
     <!-- The relay service's program, built just before this project. -->
     <EmbeddedResource Include="..\HostRelay\bin\$(Configuration)\SoftSledRelay.exe">
       <LogicalName>SoftSledRelay.exe</LogicalName>

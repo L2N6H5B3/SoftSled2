@@ -9,8 +9,8 @@ namespace SoftSled.HostSetup {
     /// Single-window host setup utility. Detects the current install state,
     /// and lets the user Install (replace Mcx2Prov.exe + import the CA cert)
     /// or Uninstall (restore the original Mcx2Prov.exe from backup + remove
-    /// the CA cert), with the SoftSled relay and
-    /// the SoftSled Features add-in as options — both run on a background thread and stream into a log.
+    /// the CA cert), with the SoftSled relay,
+    /// the SoftSled Features add-in and Windows 11 pairing as options — both run on a background thread and stream into a log.
     /// </summary>
     internal sealed class MainForm : Form {
 
@@ -18,9 +18,11 @@ namespace SoftSled.HostSetup {
         private readonly Label   _lblCert;
         private readonly Label   _lblRelay;
         private readonly Label   _lblAddIn;
+        private readonly Label   _lblWin11;
         private readonly Label   _summary;
         private readonly CheckBox _relayOption;
         private readonly CheckBox _addInOption;
+        private readonly CheckBox _win11Option;
         private readonly Button  _installButton;
         private readonly Button  _uninstallButton;
         private readonly Button  _closeButton;
@@ -32,7 +34,7 @@ namespace SoftSled.HostSetup {
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(660, 664);
+            ClientSize = new Size(660, 704);
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.White;
 
@@ -78,22 +80,32 @@ namespace SoftSled.HostSetup {
             _lblAddIn = new Label {
                 AutoSize = false, Location = new Point(20, 246), Size = new Size(620, 22),
             };
+            _lblWin11 = new Label {
+                AutoSize = false, Location = new Point(20, 270), Size = new Size(620, 22),
+            };
             _summary = new Label {
-                AutoSize = false, Location = new Point(20, 274), Size = new Size(620, 22),
+                AutoSize = false, Location = new Point(20, 298), Size = new Size(620, 22),
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             };
 
             _relayOption = new CheckBox {
                 Text = "Install the SoftSled relay (optional). It makes Media Center's screens much faster on " +
                        "extenders that use Wi-Fi. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 300), Size = new Size(617, 40),
+                AutoSize = false, Location = new Point(23, 324), Size = new Size(617, 40),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
             _addInOption = new CheckBox {
                 Text = "Install the SoftSled Features WMC Add-in (optional). It lets you start apps on your " +
                        "extender from Media Center. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 342), Size = new Size(617, 40),
+                AutoSize = false, Location = new Point(23, 366), Size = new Size(617, 40),
+                CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
+            };
+
+            _win11Option = new CheckBox {
+                Text = "Enable Extender pairing for Windows 11 (optional). It adds a driver, the certificate that " +
+                       "signed it, and a registry value. To remove it later, untick this and click Re-install.",
+                AutoSize = false, Location = new Point(23, 408), Size = new Size(617, 40),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
@@ -103,23 +115,23 @@ namespace SoftSled.HostSetup {
                 ScrollBars = ScrollBars.Vertical,
                 BackColor = Color.FromArgb(245, 245, 245),
                 Font = new Font("Consolas", 9f),
-                Location = new Point(20, 392),
-                Size = new Size(620, 204),
+                Location = new Point(20, 456),
+                Size = new Size(620, 184),
                 TabStop = false,
             };
 
             _installButton = new Button {
-                Text = "Install", Location = new Point(300, 608), Size = new Size(96, 28),
+                Text = "Install", Location = new Point(300, 656), Size = new Size(96, 28),
             };
             _installButton.Click += InstallButton_Click;
 
             _uninstallButton = new Button {
-                Text = "Uninstall", Location = new Point(404, 608), Size = new Size(112, 28),
+                Text = "Uninstall", Location = new Point(404, 656), Size = new Size(112, 28),
             };
             _uninstallButton.Click += UninstallButton_Click;
 
             _closeButton = new Button {
-                Text = "Close", Location = new Point(524, 608), Size = new Size(114, 28),
+                Text = "Close", Location = new Point(524, 656), Size = new Size(114, 28),
             };
             _closeButton.Click += (s, e) => Close();
 
@@ -130,9 +142,11 @@ namespace SoftSled.HostSetup {
             Controls.Add(_lblCert);
             Controls.Add(_lblRelay);
             Controls.Add(_lblAddIn);
+            Controls.Add(_lblWin11);
             Controls.Add(_summary);
             Controls.Add(_relayOption);
             Controls.Add(_addInOption);
+            Controls.Add(_win11Option);
             Controls.Add(_log);
             Controls.Add(_installButton);
             Controls.Add(_uninstallButton);
@@ -140,11 +154,12 @@ namespace SoftSled.HostSetup {
 
             Load += (s, e) => {
                 RefreshState();
-                // Suggest both options on a new setup. On a PC that is already set
+                // Suggest every option on a new setup. On a PC that is already set
                 // up, start from what it has, so Re-install changes nothing extra.
                 bool newSetup = !(SetupActions.IsMcx2ProvInstalled() && SetupActions.IsCaCertInstalled());
                 _relayOption.Checked = newSetup || RelayActions.IsInstalled();
                 _addInOption.Checked = newSetup || AddInActions.IsPresent();
+                _win11Option.Checked = Windows11Actions.IsWindows11() && (newSetup || Windows11Actions.IsDriverInstalled());
             };
         }
 
@@ -159,6 +174,9 @@ namespace SoftSled.HostSetup {
             bool relayUp = relay && RelayActions.IsAnswering();
             bool addIn  = AddInActions.IsPresent();
             bool addInOk = AddInActions.IsInstalled();
+            bool win11   = Windows11Actions.IsWindows11();
+            bool driver  = Windows11Actions.IsDriverInstalled();
+            bool win11Ok = Windows11Actions.IsInstalled();
 
             SetStatusLabel(_lblMcx,  "Patched Mcx2Prov.exe:",    mcx,  mcx  ? "Installed" : "Not installed");
             SetStatusLabel(_lblCert, "SoftSled CA certificate:", cert, cert ? "Trusted in root store" : "Not present");
@@ -166,6 +184,9 @@ namespace SoftSled.HostSetup {
                            relayUp ? "Running" : relay ? "Installed, but not running" : "Not installed (optional)");
             SetStatusLabel(_lblAddIn, "SoftSled Features WMC Add-in:", addInOk,
                            addInOk ? "Installed" : addIn ? "Partly installed" : "Not installed (optional)");
+            SetStatusLabel(_lblWin11, "Extender pairing for Windows 11:", win11Ok,
+                           win11Ok ? "Enabled" : driver ? "Partly enabled" : win11 ? "Not enabled (optional)"
+                                   : "Not needed on this version of Windows");
 
             if (!admin) {
                 _summary.ForeColor = Color.Firebrick;
@@ -184,6 +205,7 @@ namespace SoftSled.HostSetup {
             _installButton.Enabled   = admin;
             _relayOption.Enabled     = admin;
             _addInOption.Enabled     = admin;
+            _win11Option.Enabled     = admin && win11;
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
             // Anything to undo? the patch, a backup we could restore, the cert or an option.
             _uninstallButton.Enabled = admin && (mcx || backup || cert || relay || addIn);
@@ -202,7 +224,8 @@ namespace SoftSled.HostSetup {
                      SetupActions.PatchMcx2Prov,
                      SetupActions.ImportCaCertificate,
                      _relayOption.Checked ? RelayActions.Install : (Func<Action<string>, bool>)RemoveRelayIfInstalled,
-                     _addInOption.Checked ? AddInActions.Install : (Func<Action<string>, bool>)RemoveAddInIfPresent);
+                     _addInOption.Checked ? AddInActions.Install : (Func<Action<string>, bool>)RemoveAddInIfPresent,
+                     _win11Option.Checked ? Windows11Actions.Install : (Func<Action<string>, bool>)RemoveWin11IfInstalled);
         }
 
         private void UninstallButton_Click(object sender, EventArgs e) {
@@ -210,7 +233,8 @@ namespace SoftSled.HostSetup {
                      SetupActions.RestoreMcx2Prov,
                      SetupActions.RemoveCaCertificate,
                      RemoveRelayIfInstalled,
-                     RemoveAddInIfPresent);
+                     RemoveAddInIfPresent,
+                     RemoveWin11IfInstalled);
         }
 
         private static bool RemoveRelayIfInstalled(Action<string> log) {
@@ -221,11 +245,16 @@ namespace SoftSled.HostSetup {
             return !AddInActions.IsPresent() || AddInActions.Remove(log);
         }
 
+        private static bool RemoveWin11IfInstalled(Action<string> log) {
+            return !Windows11Actions.IsDriverInstalled() || Windows11Actions.Remove(log);
+        }
+
         private void RunAsync(string startMessage, params Func<Action<string>, bool>[] steps) {
             _installButton.Enabled = false;
             _uninstallButton.Enabled = false;
             _relayOption.Enabled = false;
             _addInOption.Enabled = false;
+            _win11Option.Enabled = false;
             _closeButton.Enabled = false;
             _log.Clear();
             Log(startMessage);

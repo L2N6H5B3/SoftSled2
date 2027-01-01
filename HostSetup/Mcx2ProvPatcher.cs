@@ -43,6 +43,10 @@ namespace SoftSled.HostSetup {
     /// is followed by <c>39</c>, not <c>6A</c>). Verified byte-identical on
     /// Win7 SP1 x86 6.1.7601.17514 (target @0x1DFD2) and x86 Embedded
     /// 6.1.7601.17631 (target @0x1DDD2).</item>
+    /// <item><b>Windows 10 x64</b> (10.0.10537, the build that pairing on
+    /// Windows 11 needs) — the error constant comes first:
+    /// <c>BB 09 01 0B 80 48 89 45 F0 8D 48 &lt;07&gt; C7 45 E0 18 00 00 00</c>
+    /// (target @0x1660F; paired on Windows 11 on 2026-12-27).</item>
     /// </list>
     ///
     /// <para>Only the surrounding stack/frame addressing differs between builds,
@@ -69,6 +73,10 @@ namespace SoftSled.HostSetup {
             new Signature(
                 prefix: new byte[] { 0x09, 0x01, 0x0B, 0x80, 0x6A },
                 suffix: new byte[0]),
+            // Windows 10 x64: mov ebx,800B0109h ; mov [rbp-10h],rax ; lea ecx,[rax+<07>].
+            new Signature(
+                prefix: new byte[] { 0xBB, 0x09, 0x01, 0x0B, 0x80, 0x48, 0x89, 0x45, 0xF0, 0x8D, 0x48 },
+                suffix: new byte[] { 0xC7, 0x45, 0xE0, 0x18, 0x00, 0x00, 0x00 }),
         };
 
         private const byte OriginalByte = 0x07; // lea ecx,[rax+7]  — CRL check enforced

@@ -1,0 +1,4 @@
+# The catalog holds the hash of the .inf, so its line endings must never change.
+softsled-mcx.inf -text
+softsled-mcx.cat binary
+*.cer binary

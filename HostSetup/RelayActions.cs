@@ -161,7 +161,7 @@ namespace SoftSled.HostSetup {
             return false;
         }
 
-        private static int Execute(string file, string arguments, out string output) {
+        internal static int Execute(string file, string arguments, out string output) {
             var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, file), arguments) {
                 UseShellExecute = false,
                 CreateNoWindow = true,
