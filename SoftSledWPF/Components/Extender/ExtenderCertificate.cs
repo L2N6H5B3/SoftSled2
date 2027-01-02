@@ -126,6 +126,22 @@ namespace SoftSled.Components.ExtenderCertificate {
         }
 
         /// <summary>
+        /// True if the CA in <paramref name="caPemPath"/> signed the certificate.
+        /// </summary>
+        public static bool IsIssuedBy(string certPath, string caPemPath) {
+            try {
+                var cert = new X509CertificateParser().ReadCertificate(File.ReadAllBytes(certPath));
+                using (var sr = new StreamReader(caPemPath)) {
+                    var ca = (BcX509Cert)new PemReader(sr).ReadObject();
+                    cert.Verify(ca.GetPublicKey());
+                }
+                return true;
+            } catch (Exception) {
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Loads a CA cert + private key from PEM files. Both may be in the same file.
         /// </summary>
         public static CaMaterial LoadCaFromPem(string certPath, string keyPath) {

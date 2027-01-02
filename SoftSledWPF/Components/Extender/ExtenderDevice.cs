@@ -62,8 +62,19 @@ namespace SoftSled.Components.Extender {
             string CACertPath = Path.Combine(certificatePath + "\\CA\\", "softsled_ca.pem");
             string CAKeyPath = Path.Combine(certificatePath + "\\CA\\", "softsled_ca.key");
 
+            // Host Setup removes older SoftSled CAs, so Media Center no longer accepts a
+            // certificate that one of those signed. Replace it, but only when not paired:
+            // the new one has another UUID, which would end a pairing that still works.
+            string existingCertificate = certificatePath + $"\\{certificateBaseName}.cer";
+            bool haveCertificate = System.IO.File.Exists(existingCertificate);
+            if (haveCertificate && !SoftSledConfigManager.ReadConfig().IsPaired
+                && !ExtenderCertGenerator.IsIssuedBy(existingCertificate, CACertPath)) {
+                m_logger.LogInfo("[ExtenderDevice] The Extender Certificate is from an older SoftSled CA, replacing it");
+                haveCertificate = false;
+            }
+
             // If there is no Client Certificate
-            if (!System.IO.File.Exists(certificatePath + $"\\{certificateBaseName}.cer")) {
+            if (!haveCertificate) {
 
                 _DeviceCertificateSubject = $"SoftSled Extender({Environment.MachineName})";
 

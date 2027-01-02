@@ -156,7 +156,8 @@ namespace SoftSled.HostSetup {
                 RefreshState();
                 // Suggest every option on a new setup. On a PC that is already set
                 // up, start from what it has, so Re-install changes nothing extra.
-                bool newSetup = !(SetupActions.IsMcx2ProvInstalled() && SetupActions.IsCaCertInstalled());
+                bool newSetup = !(SetupActions.IsMcx2ProvInstalled() &&
+                                  (SetupActions.IsCaCertInstalled() || SetupActions.HasRetiredCa()));
                 _relayOption.Checked = newSetup || RelayActions.IsInstalled();
                 _addInOption.Checked = newSetup || AddInActions.IsPresent();
                 _win11Option.Checked = Windows11Actions.IsWindows11() && (newSetup || Windows11Actions.IsDriverInstalled());
@@ -170,6 +171,7 @@ namespace SoftSled.HostSetup {
             bool mcx    = SetupActions.IsMcx2ProvInstalled();
             bool backup = SetupActions.HasMcx2ProvBackup();
             bool cert   = SetupActions.IsCaCertInstalled();
+            bool oldCert = SetupActions.HasRetiredCa();
             bool relay  = RelayActions.IsInstalled();
             bool relayUp = relay && RelayActions.IsAnswering();
             bool addIn  = AddInActions.IsPresent();
@@ -179,7 +181,9 @@ namespace SoftSled.HostSetup {
             bool win11Ok = Windows11Actions.IsInstalled();
 
             SetStatusLabel(_lblMcx,  "Patched Mcx2Prov.exe:",    mcx,  mcx  ? "Installed" : "Not installed");
-            SetStatusLabel(_lblCert, "SoftSled CA certificate:", cert, cert ? "Trusted in root store" : "Not present");
+            SetStatusLabel(_lblCert, "SoftSled CA certificate:", cert && !oldCert,
+                           oldCert ? "Older one trusted, install again to replace it"
+                                   : cert ? "Trusted in root store" : "Not present");
             SetStatusLabel(_lblRelay, "SoftSled relay:", relayUp,
                            relayUp ? "Running" : relay ? "Installed, but not running" : "Not installed (optional)");
             SetStatusLabel(_lblAddIn, "SoftSled Features WMC Add-in:", addInOk,
@@ -208,7 +212,7 @@ namespace SoftSled.HostSetup {
             _win11Option.Enabled     = admin && win11;
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
             // Anything to undo? the patch, a backup we could restore, the cert or an option.
-            _uninstallButton.Enabled = admin && (mcx || backup || cert || relay || addIn);
+            _uninstallButton.Enabled = admin && (mcx || backup || cert || oldCert || relay || addIn);
             _closeButton.Enabled     = true;
         }
 

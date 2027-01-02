@@ -23,6 +23,14 @@ namespace SoftSled.HostSetup {
 
         private const string CaCertResource = "softsled_ca.cer";
 
+        // Earlier SoftSled CAs. Their private keys are public and nothing limits
+        // what they can sign, so they are removed wherever they are found.
+        private static readonly string[] RetiredCaThumbprints = {
+            "120BA2E51FCC6692497FB31EA065057A81844D5D",   // CN=SoftSled CA (2026)
+            "B8154BAD538DD8243175D159F0B1B8E6D07ACEC6",   // CN=SoftSled CA, O=SoftSled Project, C=AU (2023)
+            "E3A47379547C59AE887C47E934497ABA95157568",   // CN=SoftSled CA, O=Softsled Open Source Project
+        };
+
         // ---- Admin check ----------------------------------------------
 
         public static bool IsAdministrator() {
@@ -123,6 +131,40 @@ namespace SoftSled.HostSetup {
         // ---- Action 2: import the CA certificate ----------------------
 
         public static bool ImportCaCertificate(Action<string> log) {
+            // Only once the new one is in, so a failure leaves things as they were.
+            return ImportCurrentCa(log) && RemoveRetiredCas(log);
+        }
+
+        /// <summary>True if an earlier SoftSled CA is still trusted.</summary>
+        public static bool HasRetiredCa() {
+            try {
+                return WithStore(OpenFlags.ReadOnly, store => RetiredCaThumbprints.Any(t => Contains(store, t)));
+            } catch {
+                return false;
+            }
+        }
+
+        private static bool RemoveRetiredCas(Action<string> log) {
+            try {
+                WithStore(OpenFlags.ReadWrite, store => {
+                    foreach (string thumbprint in RetiredCaThumbprints) {
+                        var match = store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false);
+                        if (match.Count == 0) continue;
+                        string subject = match[0].Subject;
+                        store.RemoveRange(match);
+                        log("    Removed an older SoftSled CA: " + subject);
+                    }
+                });
+            } catch (Exception ex) {
+                log("    ERROR removing older SoftSled CAs: " + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
+            if (!HasRetiredCa()) return true;
+            log("    ERROR: an older SoftSled CA is still in Trusted Root.");
+            return false;
+        }
+
+        private static bool ImportCurrentCa(Action<string> log) {
             log("• Importing the SoftSled CA certificate (Local Machine → Trusted Root)");
 
             X509Certificate2 cert;
@@ -257,7 +299,7 @@ namespace SoftSled.HostSetup {
                         log("    Removed from Local Machine Trusted Root. [OK]");
                     }
                 });
-                return true;
+                return RemoveRetiredCas(log);
             } catch (Exception ex) {
                 log("    ERROR: " + ex.GetType().Name + ": " + ex.Message);
                 return false;
