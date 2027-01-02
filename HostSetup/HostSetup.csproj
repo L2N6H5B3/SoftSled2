@@ -41,6 +41,7 @@
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Security" />
+    <Reference Include="System.ServiceProcess" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
@@ -54,6 +55,23 @@
     <Compile Include="RelayActions.cs" />
     <Compile Include="SetupActions.cs" />
     <Compile Include="Windows11Actions.cs" />
+    <Compile Include="TermsrvActions.cs" />
+    <Compile Include="TermsrvMonitorActions.cs" />
+    <!-- The Terminal Services patch logic is shared, byte-for-byte, with the
+         standalone Tools\TermsrvPatch tool and the tray monitor (one source of
+         truth for the patch signature). Linked in, not copied. -->
+    <Compile Include="..\Tools\TermsrvPatch\TermsrvPatcher.cs">
+      <Link>Termsrv\TermsrvPatcher.cs</Link>
+    </Compile>
+    <Compile Include="..\Tools\TermsrvPatch\TermsrvApply.cs">
+      <Link>Termsrv\TermsrvApply.cs</Link>
+    </Compile>
+    <Compile Include="..\Tools\TermsrvPatch\ServiceControl.cs">
+      <Link>Termsrv\ServiceControl.cs</Link>
+    </Compile>
+    <Compile Include="..\Tools\TermsrvPatch\HostFileAccess.cs">
+      <Link>Termsrv\HostFileAccess.cs</Link>
+    </Compile>
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
@@ -77,6 +95,13 @@
          WMC PC. Same files as Tools\WmcAddIn\package.cmd. -->
     <EmbeddedResource Include="..\Tools\WmcAddIn\*.cs;..\Tools\WmcAddIn\AllApps.mcml;..\Tools\WmcAddIn\build.cmd;..\Tools\WmcAddIn\install.ps1;..\Tools\WmcAddIn\SoftSled.WmcAddIn.snk;..\Tools\WmcAddIn\SoftSledApps.png;..\Tools\SsldCmdTest\SsldClient.cs;..\SoftSledWPF\Components\VirtualChannel\SsldProtocol.cs">
       <LogicalName>AddIn/%(Filename)%(Extension)</LogicalName>
+      <Visible>false</Visible>
+    </EmbeddedResource>
+    <!-- Source for the termsrv tray monitor; TermsrvMonitorActions compiles it on
+         the host at install time. The shared Termsrv*.cs come from
+         Tools\TermsrvPatch, so the patch logic is identical everywhere. -->
+    <EmbeddedResource Include="..\Tools\TermsrvMonitor\TrayProgram.cs;..\Tools\TermsrvMonitor\app.manifest;..\Tools\TermsrvPatch\TermsrvApply.cs;..\Tools\TermsrvPatch\TermsrvPatcher.cs;..\Tools\TermsrvPatch\ServiceControl.cs;..\Tools\TermsrvPatch\HostFileAccess.cs">
+      <LogicalName>Monitor/%(Filename)%(Extension)</LogicalName>
       <Visible>false</Visible>
     </EmbeddedResource>
   </ItemGroup>

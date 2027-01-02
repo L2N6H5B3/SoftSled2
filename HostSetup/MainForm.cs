@@ -19,10 +19,13 @@ namespace SoftSled.HostSetup {
         private readonly Label   _lblRelay;
         private readonly Label   _lblAddIn;
         private readonly Label   _lblWin11;
+        private readonly Label   _lblTermsrv;
+        private readonly Label   _lblMonitor;
         private readonly Label   _summary;
         private readonly CheckBox _relayOption;
         private readonly CheckBox _addInOption;
         private readonly CheckBox _win11Option;
+        private readonly CheckBox _monitorOption;
         private readonly Button  _installButton;
         private readonly Button  _uninstallButton;
         private readonly Button  _closeButton;
@@ -34,7 +37,7 @@ namespace SoftSled.HostSetup {
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(660, 704);
+            ClientSize = new Size(660, 772);
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.White;
 
@@ -83,29 +86,44 @@ namespace SoftSled.HostSetup {
             _lblWin11 = new Label {
                 AutoSize = false, Location = new Point(20, 270), Size = new Size(620, 22),
             };
+            _lblTermsrv = new Label {
+                AutoSize = false, Location = new Point(20, 294), Size = new Size(620, 22),
+            };
+            _lblMonitor = new Label {
+                AutoSize = false, Location = new Point(20, 318), Size = new Size(620, 22),
+            };
             _summary = new Label {
-                AutoSize = false, Location = new Point(20, 298), Size = new Size(620, 22),
+                AutoSize = false, Location = new Point(20, 346), Size = new Size(620, 22),
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             };
 
             _relayOption = new CheckBox {
                 Text = "Install the SoftSled relay (optional). It makes Media Center's screens much faster on " +
                        "extenders that use Wi-Fi. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 324), Size = new Size(617, 40),
+                AutoSize = false, Location = new Point(23, 374), Size = new Size(617, 40),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
             _addInOption = new CheckBox {
                 Text = "Install the SoftSled Features WMC Add-in (optional). It lets you start apps on your " +
                        "extender from Media Center. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 366), Size = new Size(617, 40),
+                AutoSize = false, Location = new Point(23, 416), Size = new Size(617, 40),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
             _win11Option = new CheckBox {
-                Text = "Enable Extender pairing for Windows 11 (optional). It adds a driver, the certificate that " +
-                       "signed it, and a registry value. To remove it later, untick this and click Re-install.",
-                AutoSize = false, Location = new Point(23, 408), Size = new Size(617, 40),
+                Text = "Enable Extender pairing for Windows 11 (optional). It adds a driver and its signing " +
+                       "certificate, a registry value, and patches Terminal Services (termsrv.dll) so the " +
+                       "extender's session is allowed. To remove it later, untick this and click Re-install.",
+                AutoSize = false, Location = new Point(23, 458), Size = new Size(617, 54),
+                CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
+            };
+
+            _monitorOption = new CheckBox {
+                Text = "Watch for Windows updates that undo the Terminal Services patch (optional). Installs a " +
+                       "small tray app that starts at sign-in and shows a notification, with an option to " +
+                       "reapply, if an update reverts the patch. To remove it later, untick this and click Re-install.",
+                AutoSize = false, Location = new Point(23, 514), Size = new Size(617, 54),
                 CheckAlign = ContentAlignment.TopLeft, TextAlign = ContentAlignment.TopLeft,
             };
 
@@ -115,23 +133,23 @@ namespace SoftSled.HostSetup {
                 ScrollBars = ScrollBars.Vertical,
                 BackColor = Color.FromArgb(245, 245, 245),
                 Font = new Font("Consolas", 9f),
-                Location = new Point(20, 456),
-                Size = new Size(620, 184),
+                Location = new Point(20, 574),
+                Size = new Size(620, 140),
                 TabStop = false,
             };
 
             _installButton = new Button {
-                Text = "Install", Location = new Point(300, 656), Size = new Size(96, 28),
+                Text = "Install", Location = new Point(300, 724), Size = new Size(96, 28),
             };
             _installButton.Click += InstallButton_Click;
 
             _uninstallButton = new Button {
-                Text = "Uninstall", Location = new Point(404, 656), Size = new Size(112, 28),
+                Text = "Uninstall", Location = new Point(404, 724), Size = new Size(112, 28),
             };
             _uninstallButton.Click += UninstallButton_Click;
 
             _closeButton = new Button {
-                Text = "Close", Location = new Point(524, 656), Size = new Size(114, 28),
+                Text = "Close", Location = new Point(524, 724), Size = new Size(114, 28),
             };
             _closeButton.Click += (s, e) => Close();
 
@@ -143,10 +161,13 @@ namespace SoftSled.HostSetup {
             Controls.Add(_lblRelay);
             Controls.Add(_lblAddIn);
             Controls.Add(_lblWin11);
+            Controls.Add(_lblTermsrv);
+            Controls.Add(_lblMonitor);
             Controls.Add(_summary);
             Controls.Add(_relayOption);
             Controls.Add(_addInOption);
             Controls.Add(_win11Option);
+            Controls.Add(_monitorOption);
             Controls.Add(_log);
             Controls.Add(_installButton);
             Controls.Add(_uninstallButton);
@@ -161,6 +182,8 @@ namespace SoftSled.HostSetup {
                 _relayOption.Checked = newSetup || RelayActions.IsInstalled();
                 _addInOption.Checked = newSetup || AddInActions.IsPresent();
                 _win11Option.Checked = Windows11Actions.IsWindows11() && (newSetup || Windows11Actions.IsDriverInstalled());
+                _monitorOption.Checked = Windows11Actions.IsWindows11() &&
+                                         (newSetup || TermsrvMonitorActions.IsInstalled());
             };
         }
 
@@ -178,6 +201,8 @@ namespace SoftSled.HostSetup {
             bool win11   = Windows11Actions.IsWindows11();
             bool driver  = Windows11Actions.IsDriverInstalled();
             bool win11Ok = Windows11Actions.IsInstalled();
+            bool termsrvPatched = win11 && TermsrvActions.IsPatched();
+            bool monitorOn = TermsrvMonitorActions.IsInstalled();
 
             SetStatusLabel(_lblMcx,  "Patched Mcx2Prov.exe:",    mcx,  mcx  ? "Installed" : "Not installed");
             SetStatusLabel(_lblCert, "SoftSled CA certificate:", cert && !oldCert,
@@ -190,6 +215,10 @@ namespace SoftSled.HostSetup {
             SetStatusLabel(_lblWin11, "Extender pairing for Windows 11:", win11Ok,
                            win11Ok ? "Enabled" : driver ? "Partly enabled" : win11 ? "Not enabled (optional)"
                                    : "Not needed on this version of Windows");
+            SetStatusLabel(_lblTermsrv, "Terminal Services patch:", termsrvPatched, TermsrvActions.StatusText());
+            SetStatusLabel(_lblMonitor, "Patch monitor (tray):", monitorOn,
+                           !win11 ? "Not needed on this version of Windows"
+                                  : monitorOn ? "Installed" : "Not installed (optional)");
 
             if (!admin) {
                 _summary.ForeColor = Color.Firebrick;
@@ -209,9 +238,12 @@ namespace SoftSled.HostSetup {
             _relayOption.Enabled     = admin;
             _addInOption.Enabled     = admin;
             _win11Option.Enabled     = admin && win11;
+            _monitorOption.Enabled   = admin && win11;
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
             // Anything to undo? the patch, the cert or an option.
-            _uninstallButton.Enabled = admin && (mcx || cert || oldCert || relay || addIn);
+            _uninstallButton.Enabled = admin && (mcx || cert || oldCert || relay || addIn
+                                                 || driver || termsrvPatched || TermsrvActions.HasBackup()
+                                                 || monitorOn);
             _closeButton.Enabled     = true;
         }
 
@@ -228,7 +260,8 @@ namespace SoftSled.HostSetup {
                      SetupActions.ImportCaCertificate,
                      _relayOption.Checked ? RelayActions.Install : (Func<Action<string>, bool>)RemoveRelayIfInstalled,
                      _addInOption.Checked ? AddInActions.Install : (Func<Action<string>, bool>)RemoveAddInIfPresent,
-                     _win11Option.Checked ? Windows11Actions.Install : (Func<Action<string>, bool>)RemoveWin11IfInstalled);
+                     _win11Option.Checked ? Windows11Actions.Install : (Func<Action<string>, bool>)RemoveWin11IfInstalled,
+                     _monitorOption.Checked ? TermsrvMonitorActions.Install : (Func<Action<string>, bool>)RemoveMonitorIfInstalled);
         }
 
         private void UninstallButton_Click(object sender, EventArgs e) {
@@ -237,6 +270,7 @@ namespace SoftSled.HostSetup {
                      SetupActions.RemoveCaCertificate,
                      RemoveRelayIfInstalled,
                      RemoveAddInIfPresent,
+                     RemoveMonitorIfInstalled,
                      RemoveWin11IfInstalled);
         }
 
@@ -249,7 +283,15 @@ namespace SoftSled.HostSetup {
         }
 
         private static bool RemoveWin11IfInstalled(Action<string> log) {
-            return !Windows11Actions.IsDriverInstalled() || Windows11Actions.Remove(log);
+            // "Anything to undo" now covers the termsrv patch, so unticking the
+            // Win11 option reverts it even when the driver was never added.
+            bool anything = Windows11Actions.IsDriverInstalled()
+                            || TermsrvActions.IsPatched() || TermsrvActions.HasBackup();
+            return !anything || Windows11Actions.Remove(log);
+        }
+
+        private static bool RemoveMonitorIfInstalled(Action<string> log) {
+            return !TermsrvMonitorActions.IsInstalled() || TermsrvMonitorActions.Remove(log);
         }
 
         private void RunAsync(string startMessage, params Func<Action<string>, bool>[] steps) {
@@ -258,6 +300,7 @@ namespace SoftSled.HostSetup {
             _relayOption.Enabled = false;
             _addInOption.Enabled = false;
             _win11Option.Enabled = false;
+            _monitorOption.Enabled = false;
             _closeButton.Enabled = false;
             _log.Clear();
             Log(startMessage);

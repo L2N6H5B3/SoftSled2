@@ -71,6 +71,9 @@ namespace SoftSled.HostSetup {
             }
             bool ok = InstallDriver(log);
             ok &= AddErrorReportingValue(log);
+            // Windows 11 also refuses the extender's session at the Terminal
+            // Services licence limit; patch termsrv.dll so it's allowed.
+            ok &= TermsrvActions.Patch(log);
             WarnAboutOldMcx2Prov(log);
             return ok;
         }
@@ -92,6 +95,8 @@ namespace SoftSled.HostSetup {
             SetupActions.RemoveCertificate(StoreName.Root, cert);
             log("    Driver signing certificate removed.");
             log("    The error reporting value stays: 0 is what Windows uses without it. [OK]");
+            // Undo the Terminal Services patch too (part of the same option).
+            TermsrvActions.Restore(log);
             return true;
         }
 
@@ -198,6 +203,13 @@ namespace SoftSled.HostSetup {
         }
 
         private const int WtsCurrentSession = -1, WtsUserName = 5, WtsDomainName = 7;
+
+        /// <summary>The interactive (console) user as DOMAIN\User — who should run
+        /// the tray monitor at logon. This is the signed-in Media Center user,
+        /// even when the tool was elevated with a different admin account.</summary>
+        public static string CurrentSessionUser() {
+            return SessionInfo(WtsDomainName) + "\\" + SessionInfo(WtsUserName);
+        }
 
         private static string SessionInfo(int what) {
             IntPtr buffer;

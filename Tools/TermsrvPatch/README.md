@@ -92,6 +92,14 @@ schtasks /create /tn "SoftSled TermsrvPatch" /ru SYSTEM /rl HIGHEST /sc ONLOGON 
     /tr "\"C:\path\to\TermsrvPatch.exe\" patch -y"
 ```
 
+**Easier: the tray monitor.** SoftSled Host Setup (the "Enable Extender pairing
+for Windows 11" option applies this patch, and a separate tickbox installs a tray
+monitor) can do this for you: `Tools\TermsrvMonitor` is a small tray app that
+watches `termsrv.dll` and, when an update reverts the patch, shows a Windows
+notification you can click to reapply — rather than silently patching behind your
+back. It shares this tool's patch logic exactly (`TermsrvApply.cs` /
+`TermsrvPatcher.cs`), so there is one source of truth for the patch bytes.
+
 ## Safety / scope
 
 - **Unknown builds are refused, not guessed.** The signature is verified
@@ -108,19 +116,19 @@ schtasks /create /tn "SoftSled TermsrvPatch" /ru SYSTEM /rl HIGHEST /sc ONLOGON 
   (extender) session to start; apply it only on a host you own and intend to use
   this way.
 
-## What is verified vs. what still needs a live host test
+## Status
 
-Verified here, against bytes identical to the live system file:
+Confirmed end-to-end on the Windows 11 host DELL-XPS-13:
 
 - the signature matches uniquely; the target is `CDefPolicy::Query`;
-- `patch` flips `75`→`EB`; `restore` flips it back; the round-trip is
-  byte-perfect.
+- `patch` flips `75`→`EB` and `restore` flips it back, byte-perfect;
+- the live service stop → replace → start sequence works (no reboot needed);
+- with the licence refusal removed, the EH-Tcp extender session starts and a real
+  extender connects after pairing.
 
-Still to confirm on the test host (DELL-XPS-13 / the extender pipeline):
-
-- the service stop → replace → start sequence on the live file;
-- that removing the licence refusal actually lets the EH-Tcp extender session
-  start end-to-end after pairing.
+The on-disk patch logic is shared with SoftSled Host Setup and the tray monitor
+via `TermsrvApply.cs` (and the patch bytes via `TermsrvPatcher.cs`), so all three
+stay in lock-step.
 
 ## Related
 

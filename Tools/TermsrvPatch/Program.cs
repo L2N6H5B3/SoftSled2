@@ -29,14 +29,11 @@
 
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Security.Principal;
 
 namespace SoftSled.TermsrvPatch {
 
     internal static class Program {
-
-        private const string BackupSuffix = ".softsled-backup";
 
         private static int Main(string[] args) {
             Console.WriteLine("SoftSled TermsrvPatch — Terminal Services extender-session licence patch");
@@ -68,7 +65,7 @@ namespace SoftSled.TermsrvPatch {
 
             if (cmd == "help") { PrintHelp(); return 0; }
 
-            string target = fileOverride ?? SystemTermsrvPath();
+            string target = fileOverride ?? TermsrvApply.SystemTermsrvPath;
             bool customFile = fileOverride != null;
             Console.WriteLine("Target: " + target);
             if (File.Exists(target)) Console.WriteLine("Version: " + SafeVersion(target));
@@ -87,8 +84,8 @@ namespace SoftSled.TermsrvPatch {
         private static int DoStatus(string target) {
             if (!File.Exists(target)) { Console.WriteLine("File not found."); return 1; }
             var state = TermsrvPatcher.InspectFile(target);
-            Console.WriteLine("Patch state: " + Describe(state));
-            string backup = target + BackupSuffix;
+            Console.WriteLine("Patch state: " + TermsrvApply.Describe(state));
+            string backup = target + TermsrvApply.BackupSuffix;
             if (File.Exists(backup)) Console.WriteLine("Backup present: " + Path.GetFileName(backup));
             return state == TermsrvPatcher.PatchState.NotFound
                 || state == TermsrvPatcher.PatchState.Ambiguous ? 1 : 0;
@@ -107,9 +104,10 @@ namespace SoftSled.TermsrvPatch {
             try { bytes = File.ReadAllBytes(target); }
             catch (Exception ex) { Console.Error.WriteLine("ERROR reading file: " + ex.Message); return 1; }
 
-            // Classify before touching anything.
+            // Classify before touching anything, so we can refuse / short-circuit
+            // and word the confirmation before the real work begins.
             var state = TermsrvPatcher.Inspect(bytes);
-            Console.WriteLine("Current patch state: " + Describe(state));
+            Console.WriteLine("Current patch state: " + TermsrvApply.Describe(state));
             switch (state) {
                 case TermsrvPatcher.PatchState.NotFound:
                     Console.Error.WriteLine("ERROR: the patch site was not found in this build.");
@@ -140,128 +138,30 @@ namespace SoftSled.TermsrvPatch {
                 Console.WriteLine("Remote Desktop Services will be briefly stopped and restarted.");
             if (!Confirm(yes)) { Console.WriteLine("Cancelled."); return 0; }
 
-            // For a restore, prefer a pristine backup if we have one.
-            byte[] newBytes;
-            string backup = target + BackupSuffix;
-            if (!patch && File.Exists(backup)) {
-                try { newBytes = File.ReadAllBytes(backup); Console.WriteLine("Using backup copy for restore."); }
-                catch (Exception ex) { Console.Error.WriteLine("ERROR reading backup: " + ex.Message); return 1; }
-            } else {
+            if (customFile) {
+                // Inspect-a-copy mode: flip the single byte and write it back,
+                // never touching services or the live system file.
                 var r = TermsrvPatcher.Apply(bytes, patch);
                 if ((patch && r != TermsrvPatcher.PatchState.Patched) ||
                     (!patch && r != TermsrvPatcher.PatchState.Original)) {
-                    Console.Error.WriteLine("ERROR: could not apply the byte change (" + Describe(r) + ").");
+                    Console.Error.WriteLine("ERROR: could not apply the byte change (" + TermsrvApply.Describe(r) + ").");
                     return 1;
                 }
-                newBytes = bytes;
-            }
-
-            if (customFile) {
-                // Inspect-a-copy mode: just write it back, no services.
-                try { File.WriteAllBytes(target, newBytes); }
+                try { File.WriteAllBytes(target, bytes); }
                 catch (Exception ex) { Console.Error.WriteLine("ERROR writing file: " + ex.Message); return 1; }
                 Console.WriteLine("Done (file only). [OK]");
                 return 0;
             }
 
-            // Take ownership so the protected file is writable.
-            try {
-                Console.WriteLine("Taking ownership / granting Administrators full control...");
-                HostFileAccess.GrantAdminsFullControl(target);
-            } catch (Exception ex) {
-                Console.Error.WriteLine("ERROR taking ownership: " + ex.Message);
-                return 1;
-            }
-
-            // Keep one pristine backup of the original (never overwrite it).
-            if (patch && !File.Exists(backup)) {
-                try { File.Copy(target, backup); Console.WriteLine("Backed up original to " + Path.GetFileName(backup)); }
-                catch (Exception ex) { Console.WriteLine("WARNING: could not back up: " + ex.Message); }
-            }
-
-            // Stop the service so the DLL is unloaded, then write, then start.
-            bool stopped = false;
-            if (!noRestart) stopped = ServiceControl.TryStopTermService(Console.WriteLine);
-
+            // The live system file: all the on-disk work (ownership, backup,
+            // service cycle, write, verify) is shared with Host Setup and the
+            // tray monitor via TermsrvApply.
             bool rebootNeeded;
-            if (!WriteProtected(target, newBytes, out rebootNeeded)) {
-                // WriteProtected already logged; it only returns false on a hard failure.
-                return 1;
-            }
-            if (!stopped && !noRestart) rebootNeeded = true; // couldn't cycle the service cleanly
-
-            if (!noRestart) {
-                ServiceControl.TryStartTermService(Console.WriteLine);
-            }
-
-            // Restore TrustedInstaller ownership to match how Windows ships it.
-            HostFileAccess.RestoreTrustedInstallerOwner(target);
-
-            // Verify the on-disk result.
-            var after = TermsrvPatcher.InspectFile(target);
-            Console.WriteLine();
-            Console.WriteLine("On-disk state now: " + Describe(after));
-            bool ok = patch ? after == TermsrvPatcher.PatchState.Patched
-                            : after == TermsrvPatcher.PatchState.Original;
-            if (!ok) {
-                Console.Error.WriteLine("ERROR: the file is not in the expected state after writing.");
-                return 1;
-            }
-
-            if (rebootNeeded || noRestart)
-                Console.WriteLine("REBOOT REQUIRED for the running Terminal Services to load the new file.");
-            else
-                Console.WriteLine(patch ? "Patched and service restarted. [OK]"
-                                        : "Restored and service restarted. [OK]");
-            return 0;
-        }
-
-        /// <summary>
-        /// Write <paramref name="bytes"/> to <paramref name="target"/>. Tries a
-        /// direct overwrite first; if the file is still mapped by a running
-        /// service (sharing violation), renames the live file aside and drops the
-        /// new one in its place, which takes effect on reboot. Returns false only
-        /// on an unrecoverable error.
-        /// </summary>
-        private static bool WriteProtected(string target, byte[] bytes, out bool rebootNeeded) {
-            rebootNeeded = false;
-            try {
-                File.WriteAllBytes(target, bytes);
-                Console.WriteLine("Wrote patched file in place (" + bytes.Length + " bytes). [OK]");
-                return true;
-            } catch (Exception exDirect) {
-                Console.WriteLine("    Direct write blocked (file in use): " + exDirect.Message);
-            }
-
-            // Fallback: rename the in-use file aside, write the new one, schedule
-            // the old to be removed on reboot.
-            try {
-                string aside = target + ".softsled-old-" + DateTime.Now.ToString("yyyyMMddHHmmss");
-                if (!MoveFileEx(target, aside, MOVEFILE_REPLACE_EXISTING))
-                    throw new IOException("rename aside failed (" + Marshal.GetLastWin32Error() + ")");
-                File.WriteAllBytes(target, bytes);
-                MoveFileEx(aside, null, MOVEFILE_DELAY_UNTIL_REBOOT); // delete old copy on reboot
-                rebootNeeded = true;
-                Console.WriteLine("Swapped the file via rename; old copy will be removed on reboot. [OK]");
-                return true;
-            } catch (Exception exSwap) {
-                Console.Error.WriteLine("ERROR: could not replace the file: " + exSwap.Message);
-                Console.Error.WriteLine("Stop Remote Desktop Services (or reboot) and try again.");
-                return false;
-            }
+            bool ok = TermsrvApply.ApplyToSystem(patch, !noRestart, Console.WriteLine, out rebootNeeded);
+            return ok ? 0 : 1;
         }
 
         // ---- helpers --------------------------------------------------
-
-        private static string SystemTermsrvPath() {
-            // If we're a 32-bit process on 64-bit Windows, %WINDIR%\System32 is
-            // redirected to SysWOW64 — use the Sysnative alias to reach the real
-            // (64-bit) System32 where the running termsrv.dll lives.
-            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            string sub = (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess)
-                         ? "Sysnative" : "System32";
-            return Path.Combine(win, sub, "termsrv.dll");
-        }
 
         private static string SafeVersion(string path) {
             try { return FileVersionInfoString(path); } catch { return "(unknown)"; }
@@ -286,17 +186,6 @@ namespace SoftSled.TermsrvPatch {
             return s != null && (s.Trim().ToLowerInvariant() == "y" || s.Trim().ToLowerInvariant() == "yes");
         }
 
-        private static string Describe(TermsrvPatcher.PatchState s) {
-            switch (s) {
-                case TermsrvPatcher.PatchState.Original:   return "ORIGINAL (licence limit enforced)";
-                case TermsrvPatcher.PatchState.Patched:    return "PATCHED (extender session allowed)";
-                case TermsrvPatcher.PatchState.NotFound:   return "NOT FOUND (unrecognised build)";
-                case TermsrvPatcher.PatchState.Ambiguous:  return "AMBIGUOUS (signature matched twice)";
-                case TermsrvPatcher.PatchState.Unexpected: return "UNEXPECTED (site holds an unknown byte)";
-                default: return s.ToString();
-            }
-        }
-
         private static void PrintHelp() {
             Console.WriteLine("Commands:");
             Console.WriteLine("  status           show the current patch state (default)");
@@ -310,13 +199,5 @@ namespace SoftSled.TermsrvPatch {
             Console.WriteLine();
             Console.WriteLine("Run elevated. A Windows update can revert the patch — just run `patch` again.");
         }
-
-        // ---- MoveFileEx -----------------------------------------------
-
-        private const int MOVEFILE_REPLACE_EXISTING   = 0x1;
-        private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
-
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool MoveFileEx(string existing, string newName, int flags);
     }
 }

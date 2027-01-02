@@ -6,5 +6,5 @@ pushd "%~dp0"
     /win32manifest:app.manifest ^
     /reference:System.ServiceProcess.dll ^
     /out:TermsrvPatch.exe ^
-    Program.cs TermsrvPatcher.cs HostFileAccess.cs ServiceControl.cs
+    Program.cs TermsrvPatcher.cs TermsrvApply.cs HostFileAccess.cs ServiceControl.cs
 popd
