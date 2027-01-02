@@ -9,7 +9,7 @@
 //   TermsrvPatch                 show the current state of termsrv.dll
 //   TermsrvPatch status
 //   TermsrvPatch patch           apply the patch (stops/starts TermService)
-//   TermsrvPatch restore         revert to the original (from backup or byte)
+//   TermsrvPatch restore         undo the patch (changes the one byte back)
 //
 // Options:
 //   -y, --yes        don't prompt for confirmation
@@ -133,7 +133,7 @@ namespace SoftSled.TermsrvPatch {
             Console.WriteLine();
             Console.WriteLine(patch
                 ? "About to PATCH termsrv.dll to allow the extender session (removes the licence limit)."
-                : "About to RESTORE the original termsrv.dll.");
+                : "About to UNDO the patch in termsrv.dll.");
             if (!customFile && !noRestart)
                 Console.WriteLine("Remote Desktop Services will be briefly stopped and restarted.");
             if (!Confirm(yes)) { Console.WriteLine("Cancelled."); return 0; }
@@ -190,7 +190,7 @@ namespace SoftSled.TermsrvPatch {
             Console.WriteLine("Commands:");
             Console.WriteLine("  status           show the current patch state (default)");
             Console.WriteLine("  patch            apply the extender-session licence patch");
-            Console.WriteLine("  restore          revert to the original termsrv.dll");
+            Console.WriteLine("  restore          undo the patch in termsrv.dll");
             Console.WriteLine();
             Console.WriteLine("Options:");
             Console.WriteLine("  -y, --yes        don't prompt for confirmation");

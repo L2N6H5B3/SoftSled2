@@ -97,25 +97,19 @@ namespace SoftSled.TermsrvPatch {
                 return true;
             }
             if (!patch && state == TermsrvPatcher.PatchState.Original) {
-                log("Already at the original — nothing to do. [OK]");
+                log("Not patched — nothing to undo. [OK]");
+                RemoveBackupIfSame(target, bytes, log);
                 return true;
             }
 
-            // Work out the bytes to write. For a restore, prefer a pristine
-            // backup if we kept one; otherwise flip the single byte back.
-            byte[] newBytes;
+            // Change the one byte in the file that is there now. The backup is
+            // never written back: Windows may have updated the file since.
             string backup = target + BackupSuffix;
-            if (!patch && File.Exists(backup)) {
-                try { newBytes = File.ReadAllBytes(backup); log("Using backup copy for restore."); }
-                catch (Exception ex) { log("ERROR reading backup: " + ex.Message); return false; }
-            } else {
-                var r = TermsrvPatcher.Apply(bytes, patch);
-                if ((patch && r != TermsrvPatcher.PatchState.Patched) ||
-                    (!patch && r != TermsrvPatcher.PatchState.Original)) {
-                    log("ERROR: could not apply the byte change (" + Describe(r) + ").");
-                    return false;
-                }
-                newBytes = bytes;
+            var r = TermsrvPatcher.Apply(bytes, patch);
+            if ((patch && r != TermsrvPatcher.PatchState.Patched) ||
+                (!patch && r != TermsrvPatcher.PatchState.Original)) {
+                log("ERROR: could not apply the byte change (" + Describe(r) + ").");
+                return false;
             }
 
             // Take ownership so the protected file is writable.
@@ -137,7 +131,7 @@ namespace SoftSled.TermsrvPatch {
             bool stopped = false;
             if (restartService) stopped = ServiceControl.TryStopTermService(log);
 
-            if (!WriteProtected(target, newBytes, log, out rebootNeeded)) {
+            if (!WriteProtected(target, bytes, log, out rebootNeeded)) {
                 // WriteProtected already logged; it only returns false on a hard failure.
                 return false;
             }
@@ -158,11 +152,37 @@ namespace SoftSled.TermsrvPatch {
                 return false;
             }
 
+            if (!patch) RemoveBackupIfSame(target, bytes, log);
+
             if (rebootNeeded || !restartService)
                 log("REBOOT REQUIRED for the running Terminal Services to load the new file.");
             else
                 log(patch ? "Patched and service restarted. [OK]"
-                          : "Restored and service restarted. [OK]");
+                          : "Patch undone and service restarted. [OK]");
+            return true;
+        }
+
+        // The backup is only clutter once the file matches it again. If it is
+        // another version, it may be the only copy, so it stays.
+        private static void RemoveBackupIfSame(string target, byte[] current, Action<string> log) {
+            string backup = target + BackupSuffix;
+            try {
+                if (!File.Exists(backup)) return;
+                if (SameBytes(File.ReadAllBytes(backup), current)) {
+                    File.Delete(backup);
+                    log("Removed the backup, which is now the same as the file.");
+                } else {
+                    log("Kept " + Path.GetFileName(backup) + ", which is a different version.");
+                }
+            } catch (Exception ex) {
+                log("WARNING: could not remove the backup: " + ex.Message);
+            }
+        }
+
+        private static bool SameBytes(byte[] a, byte[] b) {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (a[i] != b[i]) return false;
             return true;
         }
 

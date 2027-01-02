@@ -64,7 +64,7 @@ Produces `TermsrvPatch.exe` (a single, elevated, self-contained console tool).
 TermsrvPatch            show the current state (default)
 TermsrvPatch status
 TermsrvPatch patch      apply the patch, then restart Remote Desktop Services
-TermsrvPatch restore    put the original file back (from backup or by reverting)
+TermsrvPatch restore    undo the patch by changing the one byte back
 ```
 
 Options:
@@ -80,6 +80,11 @@ ownership of the protected file, stops `TermService` (and `UmRdpService`) so the
 DLL is unloaded, writes the patched file, then starts the service again. If the
 service can't be cycled cleanly it falls back to a rename-swap and tells you a
 reboot is required.
+
+`restore` works the same way on the file that is there now. It never copies the
+backup over it, because Windows may have updated `termsrv.dll` since the backup
+was made. It deletes the backup if it matches the restored file, and keeps it if
+it is a different version.
 
 ## Re-applying after a Windows update
 

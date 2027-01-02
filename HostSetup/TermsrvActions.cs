@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using SoftSled.TermsrvPatch;
 
 namespace SoftSled.HostSetup {
@@ -39,11 +38,6 @@ namespace SoftSled.HostSetup {
             return s == TermsrvPatcher.PatchState.Patched || s == TermsrvPatcher.PatchState.Original;
         }
 
-        /// <summary>True if a pristine backup of the original termsrv.dll exists.</summary>
-        public static bool HasBackup() {
-            return File.Exists(TermsrvApply.SystemTermsrvPath + TermsrvApply.BackupSuffix);
-        }
-
         /// <summary>One-line status for the Host Setup window.</summary>
         public static string StatusText() {
             if (!IsWindows11()) return "Not needed on this version of Windows";
@@ -70,7 +64,7 @@ namespace SoftSled.HostSetup {
         }
 
         public static bool Restore(Action<string> log) {
-            log("• Restoring the original Terminal Services (termsrv.dll)");
+            log("• Undoing the Terminal Services patch (termsrv.dll)");
             if (!IsSupported()) {
                 log("    termsrv.dll is not in a recognised state — leaving it unchanged. [OK]");
                 return true;
@@ -78,7 +72,7 @@ namespace SoftSled.HostSetup {
             bool reboot;
             bool ok = TermsrvApply.ApplyToSystem(false, true, Indent(log), out reboot);
             if (ok && reboot)
-                log("    Restart this PC so Terminal Services loads the original file.");
+                log("    Restart this PC so Terminal Services loads the unpatched file.");
             return ok;
         }
 

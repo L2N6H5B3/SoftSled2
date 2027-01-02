@@ -242,7 +242,7 @@ namespace SoftSled.HostSetup {
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
             // Anything to undo? the patch, the cert or an option.
             _uninstallButton.Enabled = admin && (mcx || cert || oldCert || relay || addIn
-                                                 || driver || termsrvPatched || TermsrvActions.HasBackup()
+                                                 || driver || termsrvPatched
                                                  || monitorOn);
             _closeButton.Enabled     = true;
         }
@@ -286,7 +286,7 @@ namespace SoftSled.HostSetup {
             // "Anything to undo" now covers the termsrv patch, so unticking the
             // Win11 option reverts it even when the driver was never added.
             bool anything = Windows11Actions.IsDriverInstalled()
-                            || TermsrvActions.IsPatched() || TermsrvActions.HasBackup();
+                            || TermsrvActions.IsPatched();
             return !anything || Windows11Actions.Remove(log);
         }
 
