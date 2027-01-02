@@ -7,8 +7,8 @@ namespace SoftSled.HostSetup {
 
     /// <summary>
     /// Single-window host setup utility. Detects the current install state,
-    /// and lets the user Install (replace Mcx2Prov.exe + import the CA cert)
-    /// or Uninstall (restore the original Mcx2Prov.exe from backup + remove
+    /// and lets the user Install (patch Mcx2Prov.exe + import the CA cert)
+    /// or Uninstall (undo the Mcx2Prov.exe patch in place + remove
     /// the CA cert), with the SoftSled relay,
     /// the SoftSled Features add-in and Windows 11 pairing as options — both run on a background thread and stream into a log.
     /// </summary>
@@ -169,7 +169,6 @@ namespace SoftSled.HostSetup {
         private void RefreshState() {
             bool admin  = SetupActions.IsAdministrator();
             bool mcx    = SetupActions.IsMcx2ProvInstalled();
-            bool backup = SetupActions.HasMcx2ProvBackup();
             bool cert   = SetupActions.IsCaCertInstalled();
             bool oldCert = SetupActions.HasRetiredCa();
             bool relay  = RelayActions.IsInstalled();
@@ -211,8 +210,8 @@ namespace SoftSled.HostSetup {
             _addInOption.Enabled     = admin;
             _win11Option.Enabled     = admin && win11;
             _installButton.Text      = (mcx && cert) ? "Re-install" : "Install";
-            // Anything to undo? the patch, a backup we could restore, the cert or an option.
-            _uninstallButton.Enabled = admin && (mcx || backup || cert || oldCert || relay || addIn);
+            // Anything to undo? the patch, the cert or an option.
+            _uninstallButton.Enabled = admin && (mcx || cert || oldCert || relay || addIn);
             _closeButton.Enabled     = true;
         }
 
@@ -234,7 +233,7 @@ namespace SoftSled.HostSetup {
 
         private void UninstallButton_Click(object sender, EventArgs e) {
             RunAsync("Uninstalling SoftSled host setup...",
-                     SetupActions.RestoreMcx2Prov,
+                     SetupActions.UnpatchMcx2Prov,
                      SetupActions.RemoveCaCertificate,
                      RemoveRelayIfInstalled,
                      RemoveAddInIfPresent,

@@ -221,10 +221,6 @@ namespace SoftSled.HostSetup {
                    == Mcx2ProvPatcher.PatchState.Patched;
         }
 
-        /// <summary>True if a tool-made backup of the original Mcx2Prov.exe
-        /// exists (so it can be restored on uninstall).</summary>
-        public static bool HasMcx2ProvBackup() => File.Exists(Mcx2ProvPath + ".softsled-backup");
-
         /// <summary>True if the SoftSled CA cert is in Local Machine Trusted
         /// Root. Read-only store access — does not require elevation.</summary>
         public static bool IsCaCertInstalled() {
@@ -238,10 +234,12 @@ namespace SoftSled.HostSetup {
 
         // ---- Uninstall ------------------------------------------------
 
-        public static bool RestoreMcx2Prov(Action<string> log) {
+        /// <summary>Undoes the one-byte patch in the Mcx2Prov.exe that is there
+        /// now. Never copies the backup over it: the file may have been replaced
+        /// with another version since (Windows 11 needs the Windows 10 one).</summary>
+        public static bool UnpatchMcx2Prov(Action<string> log) {
             string target = Mcx2ProvPath;
-            string backup = target + ".softsled-backup";
-            log("• Restoring the original Mcx2Prov.exe");
+            log("• Undoing the Mcx2Prov.exe patch");
             log("    Target: " + target);
 
             if (!File.Exists(target)) {
@@ -250,38 +248,40 @@ namespace SoftSled.HostSetup {
             }
 
             try {
-                log("    Taking ownership / granting Administrators full control...");
-                HostFileAccess.GrantAdminsFullControl(target);
-
-                // Prefer the pristine backup if we made one.
-                if (File.Exists(backup)) {
-                    File.Copy(backup, target, true);
-                    File.Delete(backup);
-                    log("    Restored from backup; backup removed. [OK]");
-                    return true;
-                }
-
-                // No backup — revert the single patch byte in place. Because
-                // the patch is one byte with a known before/after, this fully
-                // restores the original without needing the backup file.
                 byte[] bytes = File.ReadAllBytes(target);
                 switch (Mcx2ProvPatcher.Inspect(bytes)) {
                     case Mcx2ProvPatcher.PatchState.Original:
-                        log("    No backup, but the file is already un-patched. [OK]");
-                        return true;
+                        log("    Not patched — nothing to undo. [OK]");
+                        break;
                     case Mcx2ProvPatcher.PatchState.Patched:
+                        log("    Taking ownership / granting Administrators full control...");
+                        HostFileAccess.GrantAdminsFullControl(target);
                         Mcx2ProvPatcher.Apply(bytes, patch: false);
                         File.WriteAllBytes(target, bytes);
-                        log("    No backup found — reverted the patched byte in place. [OK]");
-                        return true;
+                        log("    Patch undone in place (1 byte changed). [OK]");
+                        break;
                     default:
-                        log("    No backup found and the patch site is not in a known state — " +
-                            "cannot revert automatically.");
+                        log("    ERROR: the patch site is not in a known state. No changes were made.");
                         return false;
                 }
+                RemoveBackupIfSame(bytes, log);
+                return true;
             } catch (Exception ex) {
                 log("    ERROR: " + ex.Message);
                 return false;
+            }
+        }
+
+        // The backup is only clutter once the file matches it again. If it is
+        // another version, it may be the only copy, so it stays.
+        private static void RemoveBackupIfSame(byte[] current, Action<string> log) {
+            string backup = Mcx2ProvPath + ".softsled-backup";
+            if (!File.Exists(backup)) return;
+            if (File.ReadAllBytes(backup).SequenceEqual(current)) {
+                File.Delete(backup);
+                log("    Removed the backup, which is now the same as the file.");
+            } else {
+                log("    Kept " + Path.GetFileName(backup) + ", which is a different version.");
             }
         }
 
