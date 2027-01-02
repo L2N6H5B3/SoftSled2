@@ -30,7 +30,9 @@ namespace SoftSled.Components.Extender {
         private byte[] _DeviceConfirmNonce;
         private byte[] _DeviceValidateNonce;
         private int _TrustState = 1;
-        private readonly string _OneTimePassword = "1234";
+        // The first four digits of the setup key. The pairing page makes a new
+        // ExtenderDevice each time it opens, so every pairing gets its own.
+        private readonly string _OneTimePassword = NewOneTimePassword();
         private string _OneTimePasswordIter;
         private byte _Iterations;
         private byte _Iter;
@@ -483,7 +485,7 @@ namespace SoftSled.Components.Extender {
             int lastNIter = _OneTimePassword.Length % _Iterations;
             int size = (iterationNum > (_Iterations - lastNIter)) ? Convert.ToInt32(_OneTimePassword.Length / _Iterations) + 1 : Convert.ToInt32(_OneTimePassword.Length / _Iterations);
             int start = (Convert.ToInt32(_OneTimePassword.Length / _Iterations)) * (iterationNum - 1);
-            m_logger.LogInfo("OTP_Iter for Iteration " + iterationNum + " is " + _OneTimePassword.Substring(start, size));
+            m_logger.LogInfo("OTP_Iter for Iteration " + iterationNum + " is " + size + " digit(s) long");
             return _OneTimePassword.Substring(start, size);
         }
 
@@ -491,6 +493,19 @@ namespace SoftSled.Components.Extender {
 
 
         #region Utilities ######################################################
+
+        private static string NewOneTimePassword() {
+            var digits = new StringBuilder(4);
+            var value = new byte[1];
+            using (var random = RandomNumberGenerator.Create()) {
+                while (digits.Length < 4) {
+                    random.GetBytes(value);
+                    // Skip 250-255, which would make 0 to 5 come up more often.
+                    if (value[0] < 250) digits.Append((char)('0' + value[0] % 10));
+                }
+            }
+            return digits.ToString();
+        }
 
         // Derives a stable, lowercase UUID for the root device from the certificate's UUID.
         private static string GetRootDeviceId(string certDeviceId) {
